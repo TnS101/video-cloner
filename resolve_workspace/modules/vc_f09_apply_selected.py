@@ -1,0 +1,599 @@
+"""Apply editor-selected F09 static + native Fusion animation to a NEW Resolve timeline.
+
+One existing VC_Agent_Bridge task. Original timeline and Editing DNA are never edited.
+No source-motion similarity or renderer fidelity is claimed.
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import re
+import traceback
+from collections import Counter
+from fractions import Fraction
+from math import hypot, log, sin, pi
+from pathlib import Path
+from typing import Any
+import xml.etree.ElementTree as ET
+
+TASK = "VC_F09_SELECTED_RECIPE_APPLY_V1"
+MODE = "vc_f09_selected_recipe_apply"
+MODULE_DIR = Path(__file__).resolve().parent
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _json(path: Path) -> dict:
+    result = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(result, dict):
+        raise ValueError(f"JSON object required: {path}")
+    return result
+
+
+def _inside(root: Path, relative: str, must_exist: bool = True) -> Path:
+    path = (root / relative).resolve()
+    if not path.is_relative_to(root):
+        raise ValueError(f"path_outside_repository:{relative}")
+    if must_exist and not path.is_file():
+        raise FileNotFoundError(path)
+    return path
+
+
+def _load(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _time(s: str) -> float:
+    return float(Fraction(s[:-1] if s.endswith("s") else s))
+
+
+def _norm(text: str) -> str:
+    return "".join(c for c in text.casefold() if c.isalnum())
+
+
+
+def _oss002_native_style(title: ET.Element, width: int, center: list[float], ordinal: int) -> dict:
+    """Reuse OSS002 FCPXML -> Text+ geometry and individual fill conversions."""
+    style = title.find("./text-style-def/text-style")
+    if style is None or width <= 0:
+        raise ValueError(f'fcpxml_caption_style_missing:{ordinal}')
+    font_size = float(style.get('fontSize') or 0)
+    stroke = float(style.get('strokeWidth') or 0)
+    shadow_offset = float(style.get('shadowOffset') or 0)
+    if font_size <= 0 or stroke < 0 or shadow_offset < 0:
+        raise ValueError(f'fcpxml_caption_geometry_invalid:{ordinal}')
+
+    def color(key: str) -> list[float]:
+        values = [float(x) for x in str(style.get(key) or '').split()]
+        if len(values) != 4 or any(not 0.0 <= x <= 1.0 for x in values):
+            raise ValueError(f'fcpxml_caption_color_invalid:{ordinal}:{key}')
+        return values
+
+    fill, outline, shadow = color('fontColor'), color('strokeColor'), color('shadowColor')
+    if len(center) != 2 or not all(0.0 <= coordinate <= 1.0 for coordinate in center):
+        raise ValueError(f'fcpxml_caption_center_outside_frame:{ordinal}')
+    alignment = str(style.get('alignment') or 'center').lower()
+    if alignment not in {'left', 'center', 'right'}:
+        raise ValueError(f'fcpxml_caption_alignment_invalid:{ordinal}:{alignment}')
+    return {
+        'Font': str(style.get('font') or 'Arial'),
+        'Style': 'Bold' if style.get('bold') == '1' else 'Regular',
+        'Size': max(0.02, font_size / width * 1.5),
+        'Center': [float(center[0]), float(center[1])],
+        'HorizontalJustificationNew': 3,
+        'HorizontalLeftCenterRight': {'left': -1.0, 'center': 0.0, 'right': 1.0}[alignment],
+        'Enabled1': 1.0,
+        'Red1': fill[0], 'Green1': fill[1], 'Blue1': fill[2], 'Alpha1': fill[3],
+        'Enabled2': 1.0, 'ElementShape2': 1.0,
+        'Red2': outline[0], 'Green2': outline[1], 'Blue2': outline[2], 'Alpha2': outline[3],
+        'Thickness2': stroke / font_size, 'OutsideOnly2': 1.0,
+        'Enabled3': 1.0, 'ElementShape3': 0.0,
+        'Red3': shadow[0], 'Green3': shadow[1], 'Blue3': shadow[2], 'Alpha3': shadow[3],
+        'Offset3': [shadow_offset / width, shadow_offset / width],
+    }
+
+
+def _static_writes(row: dict, pair: dict) -> dict:
+    """One property authority: individual geometry/fill, selected group typography/effects.
+
+    The existing OSS002 mapping is retained for geometry. Effect widths remain
+    approximate until the actual Resolve render is reviewed.
+    """
+    chosen = pair['static']['candidate']['selected_recipe_px']
+    writes = {'StyledText': row['text'], 'UseFrameFormatSettings': 1}
+    writes.update(row['native_style'])
+    writes.update({'Font': chosen['font_family'], 'Style': chosen['font_face'],
+                   'Alpha1': float(chosen['fill_opacity_trial'])})
+    if not writes['Font'] or not writes['Style']:
+        raise ValueError('selected_font_missing')
+    # Disabled effects must really be disabled, not inherited from FCPXML.
+    outline = float(chosen['outline_width_px_trial'])
+    shadow_alpha = float(chosen['shadow_opacity_trial'])
+    for key in list(writes):
+        if key.endswith(('2', '3')):
+            del writes[key]
+    writes['Enabled2'] = float(outline > 0)
+    if outline > 0:
+        # No selected RGB recorded: use the black preview-trial default.
+        # This is a rendering fallback, not a measured source color.
+        rgb = chosen.get('outline_rgb_trial', [0, 0, 0])
+        writes.update({'ElementShape2': 1.0, 'Thickness2': outline / row['source_fcp_font_size'],
+                       'OutsideOnly2': 1.0, 'Alpha2': 1.0})
+        writes.update({key: float(v) / 255 for key, v in zip(('Red2', 'Green2', 'Blue2'), rgb)})
+    writes['Enabled3'] = float(shadow_alpha > 0)
+    if shadow_alpha > 0:
+        rgb = chosen.get('shadow_rgb_trial', [0, 0, 0])
+        dx, dy = chosen['shadow_offset_xy_px_trial']
+        writes.update({'ElementShape3': 0.0, 'Alpha3': shadow_alpha,
+                       'Offset3': [float(dx) / row['frame_width'], -float(dy) / row['frame_width']]})
+        writes.update({key: float(v) / 255 for key, v in zip(('Red3', 'Green3', 'Blue3'), rgb)})
+    return writes
+
+
+def _suggest_style(row: dict, events: list[dict], matched: list[dict], groups: dict, fps: float) -> str:
+    """Suggest only. Never treat an uncertain assignment as measured or approved."""
+    start = row['start_frame'] / fps
+    end = start + row['duration'] / fps
+    words = {_norm(word) for word in row['text'].split()} - {''}
+    candidates = []
+    for event in events:
+        style_id = event.get('style_profile_id')
+        if style_id not in groups:
+            continue
+        other = {_norm(word) for word in (event.get('text') or '').split()} - {''}
+        a, b = float(event['start']), float(event['end'])
+        gap = max(0., a-end, start-b)
+        anchor = event.get('placement', {}).get('anchor', {})
+        if gap > .20 or not (words & other) or not {'x', 'y'} <= anchor.keys():
+            continue
+        distance = hypot(row['center'][0]-float(anchor['x']), row['center'][1]-(1-float(anchor['y'])))
+        candidates.append((gap, distance, abs((a+b-start-end)/2), style_id))
+    if candidates:
+        return min(candidates)[-1]
+    # No observed text match: reuse the closest already mapped caption with
+    # the same existing Basic Title font if available, otherwise closest title.
+    same_font = [m for m in matched if m['native_style']['Font'] == row['native_style']['Font']]
+    pool = same_font or matched
+    if pool:
+        return min(pool, key=lambda m: (abs(m['start_frame']-row['start_frame']),
+                                      hypot(m['center'][0]-row['center'][0], m['center'][1]-row['center'][1]),
+                                      abs(log(m['source_fcp_font_size']/row['source_fcp_font_size'])),
+                                      m['ordinal']))['style_id']
+    # An entirely unmatched reel still needs human choice. Do not guess.
+    return "unresolved"
+
+
+def plan_titles(root: Path, selections: dict, fcpxml: Path, approvals: dict | None = None) -> tuple[list[dict], dict]:
+    """Preserve exact matches; propose uncertain groups for explicit owner choice."""
+    reel = selections["reel_id"]
+    style = _json(root / "data" / reel / "analysis" / f"{reel}_caption_style.json")
+    events = style["caption_style_events"]
+    tree = ET.parse(fcpxml).getroot()
+    format_rows = tree.findall("./resources/format")
+    titles = tree.findall("./library/event/project/sequence/spine/title")
+    if len(format_rows) != 1 or not titles:
+        raise ValueError("fcpxml_format_or_titles")
+    width, height = int(format_rows[0].get("width") or 0), int(format_rows[0].get("height") or 0)
+    if width <= 0 or height <= 0:
+        raise ValueError("bad_frame_size")
+    rows, reason = [], Counter()
+    for ordinal, node in enumerate(titles, 1):
+        text = next((v.text or "" for v in node.iter("text-style")), "")
+        start = _time(node.get("offset") or "0s")
+        end = start + _time(node.get("duration") or "0s")
+        lane = int(node.get("lane") or 0)
+        frame_rate = 1.0 / _time(format_rows[0].get("frameDuration") or "1/24s")
+        frame_start = round(start * frame_rate)
+        frame_duration = round((end - start) * frame_rate)
+        transform = node.find("./adjust-transform")
+        coords = str(transform.get("position") if transform is not None else "0 0").split()
+        if not text or lane <= 0 or frame_duration <= 0 or len(coords) != 2:
+            raise ValueError(f"bad_xml_title:{ordinal}")
+        # FCPXML percentage positions are normalized to frame HEIGHT (including X).
+        center = [0.5 + float(coords[0]) * height / (100.0 * width), 0.5 + float(coords[1]) / 100.0]
+        matches = []
+        for event in events:
+            if not event.get("style_profile_id") in selections["groups"] or _norm(event.get("text") or "") != _norm(text):
+                continue
+            a, b = float(event["start"]), float(event["end"])
+            gap = max(0.0, a - end, start - b)
+            if gap > 0.20:  # don't attach unrelated words from another part of the Reel
+                continue
+            centre_gap = abs((start + end) / 2.0 - (a + b) / 2.0)
+            overlap = max(0.0, min(end, b) - max(start, a))
+            matches.append((gap, centre_gap, -overlap, event["style_profile_id"]))
+        matches.sort()
+        status = "matched"
+        selected = None
+        if not matches:
+            status = "no_source_event"
+        else:
+            best = matches[0]
+            # A different style with almost identical timing is not an exact assignment.
+            conflicting = any(m[3] != best[3] and m[0] - best[0] < 0.04 and m[1] - best[1] < 0.10 for m in matches[1:])
+            if conflicting:
+                status = "ambiguous_style"
+            else:
+                selected = best[3]
+        if selected:
+            pair = selections["groups"][selected]
+            if pair["static"]["decision"] != "candidate":
+                status = "editor_skip_or_none"
+                selected = None
+        reason[status] += 1
+        rows.append({"ordinal": ordinal, "text": text, "start_frame": frame_start, "duration": frame_duration, "lane": lane,
+                     "center": center, "style_id": selected, "status": status,
+                     "native_style": _oss002_native_style(node, width, center, ordinal),
+                     "frame_width": width,
+                     "source_fcp_font_size": float(node.find("./text-style-def/text-style").get("fontSize")),
+                     "alignment": str(node.find("./text-style-def/text-style").get("alignment") or "center")})
+    matched = [row for row in rows if row['style_id']]
+    for row in rows:
+        if row['style_id'] or row['status'] == 'editor_skip_or_none':
+            continue
+        proposal = _suggest_style(row, events, matched, selections['groups'], frame_rate)
+        row['proposed_style_id'] = proposal
+        confirmed = (approvals or {}).get(proposal)
+        if confirmed is not None:
+            if confirmed not in selections['groups'] or selections['groups'][confirmed]['static']['decision'] != 'candidate':
+                raise ValueError(f'invalid_confirmed_style:{confirmed}')
+            row['style_id'] = confirmed
+            row['status'] = 'owner_confirmed_fallback'
+    applied = sum(bool(row['style_id']) for row in rows)
+    return rows, {"total": len(rows), "matched": reason["matched"],
+                  "owner_confirmed": applied - reason['matched'], "ready": applied,
+                  "skipped": len(rows) - applied, "reasons": dict(reason),
+                  "width": width, "height": height}
+
+
+
+
+def _name(obj: Any) -> str:
+    try:
+        return str(obj.GetName() or "") if obj is not None else ""
+    except Exception:
+        return ""
+
+
+def _identity(obj: Any) -> str:
+    try:
+        return str(obj.GetUniqueId() or "") if obj is not None else ""
+    except Exception:
+        return ""
+
+
+def _native_pop_contract(text: str) -> None:
+    """Accept only the specific Bold Pop visible animation from the selected asset.
+
+    The selected static recipes disable native shadow, so the visible chain is
+    Canvas(alpha 0) -> Merge(Cap TextPlus) with Bold Pop's native Blend/Size.
+    The native hidden shadow branch is intentionally omitted.
+    """
+    if text.count('Caption_Bold_Pop = MacroOperator') != 1 or text.count('Over2 = Merge {') != 1:
+        raise ValueError('unsupported_native_bold_pop_graph')
+    block = text.split('Over2 = Merge {', 1)[1]
+    blend = re.search(r'Blend = Input\s*\{\s*Value = 1,\s*Expression = "([^"]+)"', block)
+    size = re.search(r'Size = Input\s*\{\s*Value = 1,\s*Expression = "([^"]+)"', block)
+    expected_blend = '(1-(1-min(max((time-comp.RenderStart)/Anim.NumberIn1,0),1))^3)*(1-(1-min(max((comp.RenderEnd-time)/Anim.NumberIn2,0),1))^3)'
+    expected_size = '(1+0.22*sin(min(max((time-comp.RenderStart)/Anim.NumberIn1,0),1)*3.14159265)*(1-min(max((time-comp.RenderStart)/Anim.NumberIn1,0),1)))*(1-(1-min(max((time-comp.RenderStart)/Anim.NumberIn1,0),1))^3)'
+    if not blend or blend.group(1) != expected_blend or not size or size.group(1) != expected_size:
+        raise ValueError('selected_native_animation_expressions_changed')
+
+
+def _pop_frame_values(duration: int) -> list[tuple[float, float]]:
+    """Adapt selected Bold Pop motion without hiding short-lived caption text.
+
+    Native fade/scale both start at zero. For 2-5 frame words this can hide
+    most of the text even though the Fusion graph and clip exist. Keep a
+    readable scale/alpha at every displayed frame, preserving a small pop for
+    short words and the native curves (clamped) for longer captions.
+    """
+    if duration <= 0:
+        raise ValueError('bad_caption_frame_count')
+    if duration == 1:
+        return [(1.0, 1.0)]
+    if duration <= 5:
+        # At 2-5 frames there is no room for both a fade-in and fade-out.
+        # One small size pop keeps the editor's choice without blank frames.
+        return [(1.0, 0.96 if frame == 0 else
+                 (1.04 if frame == 1 and duration >= 3 else 1.0))
+                for frame in range(duration)]
+
+    if duration < 10:
+        enter = max(1, min(6, round((duration - 1) * .6)))
+        leave = max(1, min(4, (duration - 1) - enter))
+    else:
+        enter, leave = 6, 4
+    end = duration - 1
+    values = []
+    for frame in range(duration):
+        u = min(1.0, max(0.0, frame / enter))
+        v = min(1.0, max(0.0, (end - frame) / leave))
+        ease_in = 1.0 - (1.0 - u) ** 3
+        ease_out = 1.0 - (1.0 - v) ** 3
+        native_blend = ease_in * ease_out
+        native_size = (1.0 + .22 * sin(u * 3.14159265) * (1.0 - u)) * ease_in
+        if duration < 10:
+            # Keep every frame fully opaque; retain the visible pop movement.
+            blend = 1.0
+            size = max(0.95, native_size)
+        else:
+            # Original cubic easing remains, but neither end of a word vanishes.
+            blend = max(0.90, native_blend)
+            size = max(0.93, native_size)
+        values.append((blend, size))
+    return values
+
+
+def _write(flash: Any, tool: Any, key: str, value: Any, ordinal: int) -> None:
+    result = flash.set_input(tool, key, value)
+    if result.get('ok') is not True:
+        raise RuntimeError(f'fusion_static_input_failed:{ordinal}:{key}')
+
+
+def _configure_caption(flash: Any, item: Any, row: dict, recipe: dict,
+                       oss002_style_writer: Any, static_only: bool = False) -> dict:
+    ordinal = row['ordinal']
+    comp, ci = flash.get_or_create_comp(item)
+    if comp is None:
+        raise RuntimeError(f'caption_fusion_comp_missing:{ordinal}:{ci!r}')
+    locked = False
+    try:
+        if callable(getattr(comp, 'Lock', None)):
+            comp.Lock(); locked = True
+        output = flash.find_tool(comp, 'MediaOut')
+        if output is None:
+            raise RuntimeError(f'caption_media_out_missing:{ordinal}')
+        canvas = flash.safe_call(comp, 'AddTool', 'Background', -32768, -32768, default=None)
+        text = flash.safe_call(comp, 'AddTool', 'TextPlus', -32768, -32768, default=None)
+        merge = flash.safe_call(comp, 'AddTool', 'Merge', -32768, -32768, default=None)
+        if canvas is None or text is None or merge is None:
+            raise RuntimeError(f'caption_native_tools_missing:{ordinal}')
+        def connect_graph():
+            for src, dest, inp in ((canvas, merge, 'Background'), (text, merge, 'Foreground'), (merge, output, 'Input')):
+                connected = flash.connect_tool(src, dest, inp)
+                if connected.get('ok') is not True:
+                    raise RuntimeError(f'caption_native_connection_failed:{ordinal}:{inp}:{connected!r}')
+
+        if static_only:
+            # Finish structural edits first. SetInput under Lock can read back
+            # correctly while the Resolve timeline still renders stale values.
+            connect_graph()
+            if locked:
+                comp.Unlock()
+                locked = False
+
+        for key, value in {'UseFrameFormatSettings': 1, 'TopLeftAlpha': 0.0}.items():
+            _write(flash, canvas, key, value, ordinal)
+
+        writes = _static_writes(row, recipe)
+        family, face = writes['Font'], writes['Style']
+        # Reuse the already-proven OSS002 full static style setter/readback.
+        # Its input semantics include Text+ shading elements 1/2/3 and point inputs.
+        oss002_style_writer(text, writes)
+
+        if not static_only:
+            connect_graph()
+        if static_only:
+            _write(flash, merge, 'Blend', 1.0, ordinal)
+            _write(flash, merge, 'Size', 1.0, ordinal)
+        else:
+            frames = _pop_frame_values(int(row['duration']))
+            for channel, pos in (('Blend', 0), ('Size', 1)):
+                attach = flash.ensure_bezier_modifier(comp, merge, channel)
+                if attach.get('ok') is not True:
+                    raise RuntimeError(f'caption_native_modifier_failed:{ordinal}:{channel}:{attach!r}')
+                for frame, sample in enumerate(frames):
+                    written = flash.write_animated_scalar(merge, channel, frame, sample[pos])
+                    if written.get('ok') is not True:
+                        raise RuntimeError(f'caption_pop_keyframe_failed:{ordinal}:{channel}:{frame}')
+                for frame in sorted({0, len(frames) // 2, len(frames) - 1}):
+                    result = flash.read_input(merge, channel, frame)
+                    if result.get('ok') is not True or not flash.numeric_close(result.get('value'), frames[frame][pos], .001):
+                        raise RuntimeError(f'caption_pop_keyframe_readback_failed:{ordinal}:{channel}:{frame}')
+        return {'ordinal': ordinal, 'style_id': row['style_id'], 'duration': row['duration'],
+                'font': family, 'face': face, 'text': row['text'],
+                'native_preset': None if static_only else 'Bold Pop', 'native_frame_sampled': not static_only and row['duration'] > 5,
+                'animation_visibility_policy': ('static_full_hold' if static_only else 'short_pop_no_fade' if row['duration'] <= 5 else
+                                                'native_size_with_full_opacity' if row['duration'] < 10 else
+                                                'native_curves_clamped_to_readable_minima'),
+                'source_fcpxml_size': row['source_fcp_font_size'],
+                'fusion_size_from_oss002': round(writes['Size'], 6),
+                'per_caption_color': True,
+                'group_outline_enabled': bool(writes['Enabled2']),
+                'group_shadow_enabled': bool(writes['Enabled3']),
+                'shadow_blur_applied': False,
+                'fill_opacity_trial': writes['Alpha1'],
+                'source_alignment': row['alignment'],
+                'style_readback': 'oss002_verified'}
+    finally:
+        if locked:
+            try: comp.Unlock()
+            except Exception: pass
+
+
+def run(resolve: Any, context: dict) -> dict:
+    """One derivative, one imported RGBA media item, no GUI/page switching."""
+    result = {'ok': False, 'task_id': TASK, 'applied': 0, 'skipped': 0,
+              'original_timeline_untouched': None, 'visual_fidelity_verified': False,
+              'source_motion_similarity_verified': False, 'failures': [],
+              'application_mechanism': 'shared_transparent_rgba_carrier_direct_Fusion_nodes'}
+    derivative = None
+    try:
+        payload = context['command']['payload']
+        command = context['command']
+        static_only = payload.get('static_only') is True
+        if command.get('task') != TASK or command.get('mode') != MODE or payload.get('canary_one_caption') is True:
+            raise ValueError('full_rollout_command_identity')
+        root = Path(payload['repository_root']).resolve()
+        if not (root / 'AGENTS.md').is_file():
+            raise ValueError('repository_identity')
+        paths = {key: _inside(root, payload[name]) for key, name in (
+            ('selection', 'selection_path'), ('static', 'static_path'),
+            ('animation', 'animation_path'), ('fcpxml', 'fcpxml_path'))}
+        for key, hash_name in (('selection','selection_sha256'),('static','static_sha256'),
+                               ('animation','animation_sha256'),('fcpxml','fcpxml_sha256')):
+            if _sha(paths[key]) != payload[hash_name]:
+                raise ValueError(f'input_changed:{key}')
+        selections = _json(paths['selection'])
+        reel = selections.get('reel_id')
+        if (selections.get('schema') != 'vc_f09.editor_selections.v1'
+                or selections.get('selection_provenance') != 'human_editor_selected_in_powershell'
+                or selections.get('apply_status') != 'not_applied_to_resolve'
+                or reel != payload['reel_id'] or not selections.get('groups')):
+            raise ValueError('editor_selection_identity')
+        if selections['f09_inputs_sha256'] != {
+                'static_top3_sha256': _sha(paths['static']),
+                'animation_top3_sha256': _sha(paths['animation'])}:
+            raise ValueError('stale_editor_selection')
+        if not static_only:
+            native = Path(next(iter(selections['groups'].values()))['animation']['verified_native_setting_path_at_selection'])
+            if not native.is_file() or _sha(native) != payload['native_sha256']:
+                raise ValueError('native_preset_changed')
+            _native_pop_contract(native.read_text(encoding='utf-8-sig'))
+        for style_id, pair in selections['groups'].items():
+            if pair['static']['decision'] != 'candidate':
+                raise ValueError(f'missing_editor_static_choice:{style_id}')
+            recipe = pair['static']['candidate']['selected_recipe_px']
+            if not Path(recipe['font_file']).is_file():
+                raise ValueError(f'invalid_editor_style_or_font:{style_id}')
+            if not static_only:
+                anim = pair['animation']
+                if (anim['decision'] != 'candidate' or anim['candidate']['preset'] != 'Bold Pop'
+                        or anim['candidate']['setting_sha256'] != payload['native_sha256']):
+                    raise ValueError(f'invalid_editor_animation:{style_id}')
+        if static_only and _sha(root / 'data' / reel / 'analysis' / f'{reel}_caption_style.json') != payload['caption_style_sha256']:
+            raise ValueError('caption_style_changed_since_owner_review')
+        rows, counts = plan_titles(root, selections, paths['fcpxml'], payload.get('confirmed_style_groups'))
+        result['mapping'] = counts
+        if counts['ready'] < 1 or (static_only and counts['ready'] != counts['total']):
+            raise ValueError(f'caption_mapping_requires_owner_confirmation:{counts}')
+        result['static_color_policy'] = 'individual_fcpxml_fill_for_every_caption'
+        result['static_only'] = static_only
+        result['confirmed_style_groups'] = payload.get('confirmed_style_groups', {})
+        selected_rows = [row for row in rows if row['style_id']]
+        flash = _load('vc_f09_flash', MODULE_DIR / 'advanced_transition_flash_application_v1.py')
+        phase6 = _load('vc_f09_phase6', MODULE_DIR / 'video_cloner_phase6_textplus_application.py')
+        native_rep = _load('vc_f09_oss002', MODULE_DIR / 'oss002_oss_animation_representative_batch.py')
+        manager = resolve.GetProjectManager()
+        project = manager.GetCurrentProject() if manager else None
+        if project is None or _name(project) != payload['expected_project']:
+            raise ValueError(f'Resolve_project_mismatch:{_name(project)}')
+        pool = project.GetMediaPool()
+        originals = [project.GetTimelineByIndex(i) for i in range(1, int(project.GetTimelineCount()) + 1)]
+        matches = [row for row in originals if _name(row) == payload['source_timeline_name']]
+        if len(matches) != 1 or any(_name(row) == payload['derivative_timeline_name'] for row in originals):
+            raise ValueError('source_or_derivative_timeline_identity')
+        source = matches[0]
+        start_frame = int(source.GetStartFrame() or 0)
+        basic = native_rep.canary.basic_title_rows(source)
+        for row in selected_rows:
+            matching = [b for b in basic if b['track'] == row['lane']+1
+                        and b['start']-start_frame == row['start_frame'] and b['duration'] == row['duration']
+                        and b['text_readback'] in (None, row['text'])]
+            if len(matching) != 1:
+                raise ValueError(f'source_basic_title_not_unique:{row["ordinal"]}')
+        source_before = phase6.timeline_snapshot(source)
+        current_before = project.GetCurrentTimeline()
+        derivative = source.DuplicateTimeline(payload['derivative_timeline_name'])
+        if derivative is None or _name(derivative) != payload['derivative_timeline_name'] or not _identity(derivative):
+            raise RuntimeError('derivative_creation_failed')
+        if project.SetCurrentTimeline(derivative) is not True:
+            raise RuntimeError('derivative_activation_failed')
+        dup_base = int(derivative.GetStartFrame() or 0)
+        dup_basics = native_rep.canary.basic_title_rows(derivative)
+        dup_matches = {}
+        for row in selected_rows:
+            matching = [b for b in dup_basics if b['track'] == row['lane']+1
+                        and b['start']-dup_base == row['start_frame'] and b['duration'] == row['duration']
+                        and b['text_readback'] in (None, row['text'])]
+            if len(matching) != 1:
+                raise RuntimeError(f'derivative_basic_title_not_unique:{row["ordinal"]}')
+            dup_matches[row['ordinal']] = matching[0]
+        first_track = int(derivative.GetTrackCount('video')) + 1
+        occupied, tracks = {}, {}
+        for row in selected_rows:
+            start = row['start_frame']; end = start + row['duration']
+            track = first_track
+            while any(start < b and a < end for a,b in occupied.setdefault(track, [])):
+                track += 1
+            occupied[track].append((start,end)); tracks[row['ordinal']] = track
+        while int(derivative.GetTrackCount('video')) < max(tracks.values()):
+            if derivative.AddTrack('video') is not True:
+                raise RuntimeError('overlay_video_track_add_failed')
+        # One shared transparent PNG sequence; proven Phase6 flash carrier API.
+        carrier = phase6._neutral_flash_carrier(pool, derivative, max(row['duration'] for row in selected_rows))
+        if carrier.get('ok') is not True or carrier.get('source_video_pixels_possible') is not False:
+            raise RuntimeError('transparent_carrier_missing')
+        inserted = {}
+        # Batched per overlay track, no target timeline switching.
+        for track in sorted(set(tracks.values())):
+            track_rows = [row for row in selected_rows if tracks[row['ordinal']] == track]
+            specs = [{'name': f'VC_F09_CAP_{row["ordinal"]:03d}',
+                      'start_frame': dup_base + row['start_frame'],
+                      'duration_frames': row['duration'], 'ordinal': row['ordinal']}
+                     for row in track_rows]
+            batch = flash.append_flash_carriers(pool, derivative, carrier, specs, track)
+            if batch.get('ok') is not True or len(batch['assigned']) != len(specs):
+                raise RuntimeError(f'caption_batch_append_failed:track_{track}:{batch.get("rows", [])!r}')
+            for spec, item in batch['assigned']:
+                inserted[spec['ordinal']] = item
+        result['carrier_clips_inserted'] = len(inserted)
+        applied = []
+        for row in selected_rows:
+            ordinal = row['ordinal']
+            applied.append(_configure_caption(flash, inserted[ordinal], row,
+                                             selections['groups'][row['style_id']],
+                                             native_rep.canary._set_static_style, static_only))
+            old = dup_matches[ordinal]['item']
+            if old.SetClipEnabled(False) is False or native_rep.canary._clip_enabled(old) is not False:
+                raise RuntimeError(f'derivative_basic_title_disable_failed:{ordinal}')
+            result['applied'] = len(applied)
+        result['original_timeline_untouched'] = phase6.timeline_snapshot(source) == source_before
+        if not result['original_timeline_untouched']:
+            raise RuntimeError('original_timeline_changed')
+        if len(applied) != counts['ready']:
+            raise RuntimeError('incomplete_selected_caption_apply')
+        dup_after = native_rep.canary.basic_title_rows(derivative)
+        if len(dup_after) != len(dup_basics):
+            raise RuntimeError('basic_title_inventory_changed')
+        expectation = {(row['lane']+1,dup_base+row['start_frame'],row['duration']):bool(row['style_id']) for row in rows}
+        for basic_row in dup_after:
+            key = (basic_row['track'],basic_row['start'],basic_row['duration'])
+            should_disable = expectation.get(key)
+            if should_disable is not None and basic_row['enabled'] == should_disable:
+                raise RuntimeError(f'original_title_owner_wrong:{key!r}')
+        if not manager.SaveProject():
+            raise RuntimeError('save_project_failed')
+        result.update({'ok': True, 'applied': len(applied), 'skipped': counts['skipped'],
+                       'derivative_timeline': _name(derivative), 'derivative_unique_id': _identity(derivative),
+                       'applied_samples': applied[:8], 'style_group_counts': dict(Counter(r['style_id'] for r in selected_rows)), 'native_preset_graph': None if static_only else 'Bold Pop visible text branch; duration-aware readable Blend and Size (native curves clamped for longer captions)',
+                       'native_setting_sha256': None if static_only else payload['native_sha256'],
+                       'source_timeline': _name(source),
+                       'renderer_verified': False,
+                       'style_renderer_units': 'OSS002 per-caption FCPXML size over frame width times 1.5; not renderer-calibrated',
+                       'static_style_application': 'OSS002 TextPlus full style setter with per-input readback'})
+    except Exception as exc:
+        result['failures'].append(f'{type(exc).__name__}: {exc}')
+        result['traceback_tail'] = traceback.format_exc().splitlines()[-12:]
+        if derivative is not None:
+            result['partial_derivative_timeline'] = _name(derivative)
+            result['manual_review_required'] = True
+        if 'source' in locals() and 'source_before' in locals() and 'phase6' in locals():
+            try: result['original_timeline_untouched'] = phase6.timeline_snapshot(source) == source_before
+            except Exception: result['original_timeline_untouched'] = None
+    finally:
+        try:
+            if 'project' in locals() and 'current_before' in locals() and current_before is not None:
+                project.SetCurrentTimeline(current_before)
+        except Exception:
+            result['failures'].append('current_timeline_restore_failed'); result['ok'] = False
+    return result
