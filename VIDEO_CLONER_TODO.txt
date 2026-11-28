@@ -1,0 +1,462 @@
+# VIDEO CLONER — ЕДИНЕН TODO / CHECKLIST
+
+Актуализирано: 28.11.2026 — след F09 Static Application, Fusion Unlock FIX и Actual Font Size FIX.
+Целеви срок за MVP: 06.12.2026. Водещ продуктов договор: DESIGN_DECISIONS.md (owner ACCEPT).
+ТЕКУЩА ПОЗИЦИЯ: задача 1 — Universal F09 Static Application; caption fidelity и positioning остават отворени.
+Историята A–D е запазена. Активният MVP checklist е в блока „ПЕТ ОСТАВАЩИ ЗАДАЧИ ДО MVP“.
+
+[X] прието / доказано   [~] частично / proof   [ ] предстои   [D] отложено
+
+**СТАТУСИТЕ НЕ СА EXECUTION QUEUE. СЛЕДВАЩАТА ЗАДАЧА Я ИЗБИРА OWNER.**
+
+## WIN CONDITION
+
+Instagram Reel URL → локален детерминистичен анализ на ВСИЧКИ налични слоеве → Top 3 реални caption style/animation кандидати за всяка различна style група → визуален човешки избор → правилно editable приложение в Resolve → durable editor-neutral Editing DNA с ВСИЧКИ налични analysis layers + Smart Template SAVE/LOAD → по-късно отделен Auto Editor проект.
+
+Smart Template е крайният продукт; Resolve е задължителен application/visual proof. MVP: текущият Reel + поне един различен Reel през същия код, без Reel-specific patches. Минималният UI е задължителен; красивият UI и Auto Editor са след MVP.
+
+Resolve = proof/adapter. Никой AI агент не участва в production обработката.
+
+**ВАЖНО:** Animation matching търси най-близките РЕАЛНИ локални presets, не 1:1 копиране. Работи с детерминистичен fingerprint на механизъм, посока, форма, последователност, приблизителен timing и coverage. Custom source animations могат да се сравняват с nearest presets; НЕ се изисква индивидуално frame-by-frame tuning или точна playback speed за всеки caption.
+
+`Unknown` означава непотвърден механизъм, НЕ празен избор. При налична библиотека се предлагат до 3 реални кандидата за ръчен избор, като ясно се различават измерена прилика и резервна подредба по поддържани канали.
+
+---
+
+## A. ОСНОВА (ЗАПАЗЕНА ИСТОРИЯ / НАЛИЧНИ МЕХАНИЗМИ)
+
+[X] Cuts, beatmap/audio/transcript, captions, transitions, motion анализи налични.
+
+[X] Reel #6: 127 editable titles; 106/106 cues (структурен, не визуален proof).
+
+[X] Запазени предишни source alignment, phrase persistence, lifecycle, motion fixes.
+
+[~] Caption fidelity: предишните structural proofs не доказват правилни visual text/case, lifecycle, timing или липса на duplicate editable captions. Отворено в MVP задача 1.
+
+[~] Не е потвърден универсален visual ACCEPT на всички captions в Resolve.
+
+[~] Финален Smart Template / Editing DNA SAVE/LOAD все още не е завършен.
+
+---
+
+## B. F16 — ЛОКАЛНА БИБЛИОТЕКА
+
+[X] Реални шрифтове и Fusion/Mixkit preset archives локално.
+
+[X] F09 inventory: 371 font files, 390 font faces, 49 preset refs.
+
+[X] NovaTitles.zip → NovaTitles.drfx → 40 Fusion `.setting` title presets.
+
+[X] Достъп до реалните Fusion keyframes/curves е доказан.
+
+[~] Curve Matching V0: 9/40 NovaTitles presets имат измерими scalar Transform curves.
+
+[X] D4 Windows: 40 реални NovaTitles assets са проверени с директно прочетени SHA-256 и библиотечни paths.
+
+[D] Разширяване на parser-а за останалите 31 presets и другите локални animation assets — само при конкретен блокиращ случай; не е отделна MVP задача.
+
+[~] Преносимост, лицензен inventory, актуален README не са окончателно приети.
+
+[D] Масово инсталиране на 1680 faces — не е blocking.
+
+---
+
+## C. F09 — ЕДИНЕН CAPTIONS MATCHER (ДА СЕ ЗАПАЗИ)
+
+[X] V1.0.18: един Resolve call през VC_Run_Agent_Task/VC_Agent_Bridge/F09.
+
+[X] Reel #6: 5/5 style profiles, 15 static Top 3 кандидат-рецепти в общ JSON.
+
+[X] Glyph mask от fill (без effects), observed OCR text; Style 02–04 визуално подобрени.
+
+[X] Style 05 „Miami“ достатъчно добър според owner — НЕ го тунингвай.
+
+[X] Независими font/face/weight, glyph/proportions и fill color comparisons.
+
+[X] Една selected_recipe_px за всеки Top 3 кандидат.
+
+[X] Static Top 3 рецептите и visual proofs са запазени през F09 R1–R4 live тестовете.
+
+[~] Absolute size в matcher-а е approximate Pillow px, не Resolve/Fusion units. Actual Size FIX вече използва native DoD + OCR bounds при application (виж MVP задача 1); не е доказан точен размер за всеки caption.
+
+[~] Outline/shadow са evidence-gated, но не универсално точни.
+
+[~] Opacity known-plate calibration 30/60/100% PASS; реален alpha неустановен.
+
+[D] Допълнително opacity tuning — не блокира animation matching.
+
+---
+
+## D. F09 — ANIMATION LAYER (ЗАПАЗЕНА DEVELOPMENT ИСТОРИЯ)
+
+Исторически [X] означава изпълнен/доказан конкретен механизъм или тест, НЕ финален visual ACCEPT. Отворените граници по-долу не са самостоятелна execution queue; MVP работата по анимациите е в задача 2.
+
+### D1. SOURCE MOTION / FALSE-POSITIVE INVESTIGATION
+
+[X] Reel #6: 302 style events, 80 първоначални upstream motion detections.
+
+[X] Bedroom: 16 реални кадъра проверени.
+
+[X] Bedroom не е надежден uniform scale — OCR bbox е повлиян от последователно появяване на буквите.
+
+[X] Change: открито смесено caption/composition движение и общ zoom.
+
+[X] get paid: доказано споделено движение, не надежден independent slide.
+
+[X] Трите първоначални случаи обосноваха нуждата от Motion-Isolation Gate.
+
+[X] Първоначалните погрешни scale/slide интерпретации не се използват като ground truth.
+
+### D2. MOTION-ISOLATION GATE
+
+[X] R1: отделяне на independent, shared/group и insufficient/unstable motion.
+
+[X] R1 false-positive fix: общият zoom не се приема за независимо caption движение.
+
+[X] R1 live ACCEPT: 80 events, 0 independent candidates, static Top 3 запазени.
+
+[X] R2: rotation-aware scale/rotation measurements и appearance brightness proxy.
+
+[X] R2 live ACCEPT без regression.
+
+[X] R3: независимо compound motion може да се потвърди чрез статична сцена и стабилен контролен надпис.
+
+[X] Nova 3D Pop positive render с детайлен статичен фон.
+
+[X] R3 controlled proof: independent scale+rotation потвърден.
+
+[X] R3 live ACCEPT без regression.
+
+[X] R3.1: sparse/partial glyph masks вече не развалят валидните pose measurements.
+
+[X] Истински PaddleOCR на Windows GPU: 60/60 кадъра, два проследени текстови обекта.
+
+[X] R3.1 real OCR replay: Nova 3D Pop → independent_compound_motion_candidate.
+
+[X] CONTROL остава извън animation ranking.
+
+[X] R3.1 live ACCEPT без regression.
+
+[X] Opacity/brightness не се смесват: brightness proxy НЕ е доказателство за точна alpha стойност.
+
+### D3. AUTOMATIC OCR TRACKLET INTAKE — R4
+
+[X] R4 включва OCR tracklets и при upstream animation.detected=false.
+
+[X] Без hardcoded думи, ръчни bounding boxes или човешки избор на events в production.
+
+[X] Всеки допълнителен кандидат преминава през R3.1 Motion-Isolation Gate.
+
+[X] Unknown/insufficient events се запазват, а не се обявяват автоматично за static.
+
+[X] R4 local installation: 37/37 tests PASS.
+
+[X] R4 live ACCEPT през VC_Run_Agent_Task/Bridge/F09.
+
+[X] Reel #6: 302 events considered, 110 gate evaluated.
+
+[X] Източници: 80 upstream + 30 supplemental OCR + 192 insufficient OCR evidence.
+
+[X] Предишните 80 motion decisions са запазени.
+
+[X] 15/15 static Top 3 рецепти и visual proofs са непроменени.
+
+[X] Resolve modified = false.
+
+[~] Reel #6: 0 доказани independent candidates. Това НЕ доказва липса на реални анимации.
+
+[~] Detection/measurement coverage върху непознати видеа още не е универсално доказан.
+
+### D4. SOURCE-TO-LOCAL-PRESET CURVE MATCHING — MECHANISM-AWARE TOP 3
+
+**ПРОДУКТОВ WIN CONDITION:** автоматичен, локален, детерминистичен Top 3 от РЕАЛНИ assets в animation library за всяка различна caption style група, когато има достоверен source evidence. Най-близки приложими кандидати, НЕ 100% frame-perfect копия. Unknown остава unknown, но редакторът получава реални възможности за избор.
+
+#### ЗАПАЗЕНИ ДОКАЗАТЕЛСТВА — НЕ ПОВТАРЯЙ ОТ НУЛАТА
+
+[X] Реални NovaTitles `.setting` keyframes: 40 assets, paths и SHA-256; V0 извлича 9 сравними Transform scale/rotation curves.
+
+[X] V0 Windows real OCR proof: Nova 3D Pop #1, scale RMSE 0.00197 и rotation RMSE 0.0704°; Nova Clean/Outrun са partial scale-only.
+
+[X] Missing-channel penalties, no name-based scoring, ограничена time normalization/fit и provenance.
+
+[X] V1.1/V1.2: реално position/slide visual recovery; Nova Slide #1 по position shape, без измислен OCR XY evidence.
+
+[X] V1.3: `StyledTextFollower` inventory — 10 follower presets, 9 linked opacity curves; Delay не е измерена alpha/duration.
+
+[X] V1.4 Unified Animation Matcher — общ read-only comparator за доказаните Pop/Slide mechanisms; Windows ACCEPT.
+
+[X] V1.5.2 — deterministic timing tie-break, 38/38 Windows tests, cross-platform JSON PASS.
+
+[X] V1.5.3 — real event-to-style-group mapping + sensitivity; 39/39 Windows PASS, cross-platform JSON PASS.
+
+[X] Reel #6: `Bedroom` е свързан към `style_event_caption_tracklet_0103` и `style_02_spoken_caption`; първоначалният R4 decision остава `unstable_text_geometry` (НЕ е R4 independent-motion ACCEPT).
+
+[X] V1.6.3 — 8 real Resolve follower renders (5 секунди всеки); 4/8 измерими; условен render-based Top 3; Windows ACCEPT.
+
+[X] V1.6.4 — 3 baseline replay recipes + 3 реални MP4 previews, Fusion paths/SHA-256; Windows JSON_BYTE_IDENTICAL PASS. Това са BASELINE assets, не full adapted recipes.
+
+[X] V1.7 — spatial entrance comparison с позиционни зони, 16/16 Windows tests PASS; Top 3 за Bedroom: Nova Bounce → Nova Rainbow → Nova Gold.
+
+[X] Owner visual judgement: Nova Bounce изглежда най-близо до Bedroom. Това е evidence за пропуск на old brightness RMSE, НЕ hardcoded scoring label.
+
+[X] Source onset от 43 оригинални Reel #6 кадъра: последен невидим кадър 249; първи видим 250; стабилно/почти пълно появяване около 259–261.
+
+[X] Native Resolve Bounce placement proof: preset старт frame 249 → видимо начало frame 250; Windows 4/4 PASS; RMSE 0.241807 baseline → 0.164340 native (~32% по-нисък proxy error).
+
+[X] Full entrance source/native measurement: 3/3 Windows PASS; onset 250/250, source complete 261, Bounce 1.0× complete 263; 1.0× full-window RMSE 0.175247. Offline 1.2× ≈0.099006 е само хипотеза, НЕ native proven и НЕ задължителен fix.
+
+#### КРИТИЧНО РЕШЕНИЕ — ОТХВЪРЛЕН ПОДХОД
+
+[D] Stop per-caption frame-perfect tuning, оптимизация на speed/phase за Bedroom и повторни Resolve renders за всяка минимална разлика от 1–2 кадъра. Това НЕ мащабира в Content Ecosystem.
+
+[D] Не прави 1.2× Nova Bounce render следваща задача; speed fit е частичен диагностичен сигнал, не Win Condition.
+
+[D] Не измисляй нови stages/harnesses/ZIP proofs за всяка дребна numerical разлика. Не калибрирай scoring по предпочетено preset име.
+
+#### D4 — MECHANISM-AWARE TOP 3: ИЗПЪЛНЕНИ DEVELOPMENT СТЪПКИ
+
+[X] Mechanism-aware Top 3 ranking върху СЪЩИЯ Unified Matcher (reuse V0–V1.7): един source animation fingerprint → сравнение с реални налични preset fingerprints → кандидат #1/#2/#3, asset path+SHA, per-channel evidence, missing/unsupported coverage и uncertainty.
+
+[X] Съвместимият mechanism family (transform / translation / follower appearance) и посоката/формата имат приоритет пред случайно нисък brightness error; timing е приблизителен сравнителен фактор, не точна ръчна настройка на всеки caption.
+
+[X] Един и същ comparator работи с трите вече налични позитивни източника: Nova 3D Pop, Nova Slide и Bedroom; без name-specific rules и без нова OCR обработка или Render-for-each-candidate workflow.
+
+[X] Негативен случай: липсващ/недостатъчен source evidence → unknown mechanism с ясно означен Top 3 от реални assets. Без фалшиво „static“ или измислена similarity. R4 gates и static 15/15 остават неизменни.
+
+[X] D4 Windows verification: 39/39 tests PASS; един comparator за Pop, Slide и Bedroom с реални asset paths/SHA-256.
+
+[X] Development positive examples: Pop → Nova 3D Pop #1; Slide → Nova Slide #1; Bedroom → Nova Bounce #1. Резултатите са условни за измерените механизми, не universal production ACCEPT.
+
+#### D4 — CROSS-REEL GENERALIZATION / REEL #3
+
+[X] Source discovery: намерен различен реален Reel #3 (`DZatr0EJt4B`) със съществуващи OSS-002 caption motion recipes.
+
+[X] Извлечени 106 съществуващи animation recipes без повторен OCR или пълен видеоанализ.
+
+[X] Първоначален technical transfer: 11/106 events с достатъчни position curves за условно shape-based сравнение; останалите 95 с недостатъчен evidence.
+
+[X] Windows cross-reel technical transfer: същият matcher работи с реалната NovaTitles библиотека и връща Top 3 за 11 допустими position-curve events.
+
+[X] Source contact sheet: 11 събития, 44 реални кадъра, прегледани визуално.
+
+[X] Dense visual review: 48 последователни кадъра за `sub_081` и `sub_090`.
+
+[X] Установен проблем: измереното движение не винаги принадлежи на конкретната дума; appearance, stacking, текстова смяна и композиционно движение могат да бъдат погрешно интерпретирани като самостоятелен slide.
+
+[X] Първоначалните 11 conditional matches не се приемат за 11 визуално доказани правилни animation matches.
+
+[ ] Независима визуална generalization: правилният animation mechanism и качеството на Top 3 още не са доказани върху различен реален source.
+
+#### D4 — UNIVERSAL ASSOCIATION FIX
+
+[X] Направена е универсална deterministic корекция без hardcoded правила за отделни captions, preset имена или специално обработване на `sub_081`/`sub_090`.
+
+[X] Разделени са mechanism verification и candidate ranking. Непотвърдената връзка между движение и текст означава `unknown`, а не автоматично `translation_xy`.
+
+[X] `Unknown` НЕ означава празен избор: редакторът получава до 3 реални локални presets за окончателен ръчен избор.
+
+[X] При налични сравними curves Top 3 се подрежда по измерена motion shape, но без да се обявява механизмът за доказан.
+
+[X] При недостатъчни curves Top 3 се подрежда по библиотечно channel coverage и стабилен asset path. Това е резервен shortlist, НЕ доказана source similarity.
+
+[X] Windows Association FIX: 106 събития обработени; 11 shape-based conditional Top 3 и 95 coverage-only Top 3.
+
+[X] Всички 106 събития запазват `unknown` mechanism с непразни editor choices.
+
+[X] 0 independently verified mechanism matches — правилно обозначена граница на текущите source данни.
+
+[X] Negative control: `unknown_insufficient_or_unsupported_source_evidence` с 3 реални candidates, без измислен similarity score.
+
+[X] Windows output: 40 реални NovaTitles assets с директно проверени SHA-256 и asset paths.
+
+[X] Baseline recipes: native `.setting` path/SHA-256, оригинални preset defaults и `timing_adaptation: null` когато няма доказателства.
+
+[X] Output съдържа provenance, supported/missing channels, uncertainty, candidate ranking basis и отделен mechanism verification status.
+
+[X] `production_ranking_authorized: false` — development FIX не е интегриран автоматично във F09.
+
+[X] F09 R4, 15/15 static Top 3, Resolve и Git остават непроменени.
+
+#### D4 — ОСТАВАЩИ ГРАНИЦИ
+
+[~] Техническият transfer към Reel #3 е доказан. Визуална generalization не е приета.
+
+[~] Position curves позволяват условно сравнение, но не доказват, че движението принадлежи на правилния текстов елемент.
+
+[~] Coverage-only Top 3 осигурява реален ръчен избор, но не е измерена визуална прилика.
+
+[X] D4.1 Source-to-Text Association — Windows ACCEPT: 106/106 events проверени чрез съществуващите OCR tracklets и composition evidence, без нов OCR.
+
+[X] Разграничени са 6 случая с корелирано групово движение, 3 с непотвърдена независимост и 2 със сменен/смесен текст. Останалите 95 нямат достатъчни curves.
+
+[X] Запазени са 106/106 непроменени Top 3 предложения за ръчен избор; 0 фалшиво потвърдени independent mechanisms.
+
+[X] D4.2 — Independent Visual Generalization (тестът е изпълнен; visual generalization НЕ е приета): избери различен реален Reel с достатъчен motion evidence; потвърди визуално движението на същия текстов елемент и независимостта му от камерата/композицията; сравни го с Top 3 реални native presets чрез source ↔ render contact sheet. Без hardcoded правила, нов OCR или per-caption tuning.
+
+[X] D4.2 FIX — Корекция на OCR timestamp → source video frame mapping и повторна визуална проверка на избраните събития
+
+[X] D4.2 FIX — Поддържай сравнение на посока и нормализирана форма на движение между source и native preset curves с различна продължителност, в СЪЩИЯ Unified Matcher. Timing остава приблизителен диагностичен фактор. Без per-caption speed tuning, нов scoring по имена или екстраполация, представена като измерване.
+
+[X] Повтори Windows ranking за „This“. Изискване: измерими candidate scores и ясно обозначени unsupported channels/uncertainty, преди native Top 3 visual comparison.
+
+[X] D4.2 Native Visual Proof — трите реални presets (Nova Slide, Nova Clean Blue, Nova Orange) са рендерирани в Resolve с native defaults. Генерирани и прегледани са source ↔ preset contact sheets за „This“.
+
+[X] D4.2 Visual Generalization — поправени и проверени са timestamp mapping, visual crop и диагностиката на посоката. Реалният тест установи недостатъчна визуална прилика на Top 3. Това НЕ означава успешен generalization proof.
+
+[X] **Universal Non-Empty Top 3 Fallback — Unified Matcher:** При неизвестен или неподдържан source mechanism първо избери реалните presets с най-добро съответствие на наличните измерени канали. Ако са по-малко от 3, допълни до 3 с други валидни assets от библиотеката, подредени детерминистично по налична съвместимост и coverage. Запази реалните asset paths/SHA-256, explicit uncertainty и разграничение measured/fallback. Никога не измисляй similarity score или preset. Ако библиотеката е недостъпна, върни явна грешка, не фиктивни кандидати. Без промени по F09 R4.
+
+[~] Historical Editor Preferences — поддържат се като optional tie-break, но няма проверена реална история от Editing DNA/Smart Template selections.
+
+[ ] Независим visual generalization proof върху нов реален source с достатъчен motion evidence.
+
+[X] При потвърдена връзка използвай mechanism-aware Top 3; при недостатъчно доказателство запази unknown mechanism + до 3 реални библиотечни кандидата за ръчен избор.
+
+[X] Проверен е резултатът върху реални source кадри, без нов OCR, per-caption tuning или промени по F09 R4. Диагностичният инструмент е case-specific, но не въвежда hardcoded ranking правила в Matcher.
+
+[~] Universal Direction Consistency — обща read-only имплементация и Windows negative-case ACCEPT. Проверени са диагностиката и запазването на ranking при unknown evidence. Реален positive-case proof на автоматичното пренареждане и production integration още липсват.
+
+[~] Production integration — standalone F09 Bridge вече връща реални animation fallback кандидати; свеж комбиниран Phase6 → F09 run не е доказан. Не приемай автоматично, че всички D4 development механизми са production интегрирани.
+
+[ ] Автоматично и независимо потвърждение на source motion ↔ конкретен текстов елемент, когато съществуващият evidence позволява.
+
+[ ] Owner visual ACCEPT на достатъчно надежден cross-reel Top 3 animation result.
+
+---
+
+### ПО-НАТАТЪК — НЕ СЕ СТАРТИРА АВТОМАТИЧНО
+
+[~] Поддържани от библиотеката extraction/comparison: Transform scale/rotation, position/slide и follower appearance; reveal/mask/blur/fade/persistence и Mixkit не са универсално покрити. Разширявай само при конкретен source и действителен usable mechanism.
+
+[~] Custom-source nearest-preset matching работи частично за наличните fingerprints, с missing-channel penalties; generalization не е приет.
+
+[~] Реално source ↔ render сравнение е доказано за Bedroom subset; не е изискване за ръчно render-ване на всеки бъдещ кандидат.
+
+[~] Similarity/coverage/uncertainty: налични измерими partial scores и guards; cross-mechanism similarity още не е универсално калибрирана.
+
+[~] Top 3 РЕАЛНИ animation contenders за Bedroom съществуват, но само за конкретно измерения entrance mechanism. Това още не са 3 пълни style+animation recipes за целия Reel.
+
+[X] Приложими baseline recipes с provenance + bounded/optional adaptations, запазени като editor-neutral JSON; непотвърдените параметри са unset/unknown, не измислени.
+
+[X] Наличен е read-only Top 3 animation candidate output с действителни library assets, SHA-256, native baseline recipes и uncertainty, включително при непотвърден source mechanism.
+
+## F09 — Product Integration / Editor Review / Apply (ЗАПАЗЕНИ CHECKPOINTS)
+
+[X] Universal Non-Empty Animation Top 3: Windows ACCEPT — 40 реални NovaTitles assets, 5/5 test families с по 3 кандидата, реални paths/SHA-256, без измислени similarity scores.
+
+[X] Owner ACCEPT/FIX на техническия animation candidate output; visual quality/generalization остава отворена.
+
+[X] Standalone F09 Bridge: 5 style groups × 3 static candidates (15/15), отделни animation Top 3/fallback results. Запазени Static R4 решенията.
+
+[~] Fresh Phase6 → F09 combined run и Top 3 ПЪЛНИ style+animation recipes не са доказани end-to-end. Unknown остава unknown.
+
+[X] Editor Review Pack: source caption crops, static Top 3 comparisons и реални animation asset references; moving previews не са налични в последния pack.
+
+[X] Minimal PowerShell Editor Selection: избор на 1 static и 1 animation candidate за група, skip/none. Текущият Reel има 5 записани избора; Bold Pop е избран за всички 5 (owner preference, не доказана source identity).
+
+[X] 27.11.2026 — първо успешно F09 apply: 101/124 matched captions, 23 skipped; fast shared transparent RGBA carrier + editable Fusion TextPlus/Background/Merge, без стария GUI/paste подход. Bold Pop visible branch е реконструиран, не пълният native MacroOperator.
+
+[X] 27.11.2026 — full-Reel H.264 render: 1080×1920, 24 fps, 965 frames; 101 caption triplets / 11 contact sheets. Render success ≠ visual fidelity ACCEPT.
+
+[X] 28.11.2026 — STATIC APPLICATION FIX: общ F09 static setter, независим static-only режим, премахнати hardcoded бройки (101 captions / 5 groups), избраните outline/shadow и индивидуалният fill се пренасят по договора.
+
+[X] 28.11.2026 — FUSION UNLOCK FIX: стилът се прилага след Unlock; owner потвърди автоматична видимост в Edit без ръчни Fusion промени. 124/124 структурно приложени, 0 failures, 0 skipped. 101 matched + 23 тестово потвърдени чрез CMD; последните НЕ са визуално одобрени.
+    Checkpoint timeline: VIDEO_CLONER_DZsqH7auhjt_MVP_V1_F09_STATIC_fb0a47f5.
+    Evidence: VC_F09_STATIC_UNLOCK_RESULT.zip, run 20261128T184526799320Z_f1be023a530541a484f4a0b9fb0a47f5.
+
+[X] 28.11.2026 — ACTUAL FONT SIZE FIX: native TextPlus DoD измерване вместо некалибриран FCPXML размер като окончателна стойност. 7/7 native measurement proof; 124/124 apply, 0 failures. 68 индивидуални OCR targets, 56 оценени чрез same-style native calibration. Median native/source height ratio 98.3%, width ratio 94.4% за измерените 68; това НЕ е процент на обща визуална точност. Owner потвърди значително по-добър sizing.
+    Latest timeline: VIDEO_CLONER_DZsqH7auhjt_MVP_V1_F09_STATIC_1f117663.
+    Evidence: VC_F09_ACTUAL_SIZE_RESULT.zip, run 20261128T194116453839Z_35f9536003a74b76bc2c62ce1f117663.
+    Report: original_timeline_untouched=true; renderer_verified=false; visual_fidelity_verified=false. Source ownership и visual fidelity остават за проверка.
+
+[~] Source Preservation & Editable Ownership: оригиналният timeline е запазен според report; финална проверка за duplicate editable owners, source pixels/cuts/audio/transitions и lifecycle остава в задача 1.
+
+[~] Persistent Editor-Accepted Selection History: optional historical tie-break съществува; durable Editing DNA selections още не са доказани (задача 3). Без нова база данни като отделна задача.
+
+[~] Smart Template Visual Candidate Previews & Override: static review съществува; визуално потвърждение на несигурните групи и минимален UI са част от MVP задачи 1/4. Не се представя изборът като доказана source identity.
+
+============================================================
+ПЕТ ОСТАВАЩИ ЗАДАЧИ ДО MVP — АКТИВЕН CHECKLIST
+============================================================
+
+[~] 1. UNIVERSAL F09 STATIC APPLICATION <<< WE ARE HERE
+    Цел: общо, повторяемо и визуално правилно приложение на избраните static styles към всички реални editable captions. Без работа по анимациите на този етап.
+
+    [X] Общ F09 application механизъм: съществуващ Bridge + transparent carrier + Fusion nodes + OSS002 setter; без hardcoded caption/group counts.
+    [X] Fusion → Edit visibility: Unlock FIX; надписите се виждат без ръчно редактиране на Fusion.
+    [X] Structural application: 124/124, 0 failures, 0 skipped; static-only режим. Това е покритие на сегашния входен списък, не доказателство, че всички 124 са уникални или визуално правилни.
+    [X] Правила за статичните параметри по договора:
+        - F09 избор за групата: font family, face/weight, outline/stroke, shadow.
+        - Индивидуален source анализ: size, color/fill, position/alignment, text, timing/duration и composition/lifecycle.
+        - Opacity: достатъчно близка, с приоритет върху четимостта; unknown не е измерена стойност.
+    [X] ACTUAL FONT SIZE FIX: native DoD fitted to source OCR bounds; 68 измерени + 56 estimated. Owner ACCEPT на общата корекция; не връщай стария произволен размер като окончателна стойност.
+    [~] Оставаща size fidelity: непълно индивидуално OCR покритие и ненадеждни наблюдения. Адаптирай съществуващия анализ само при доказан проблем; запази native fitting. Без per-caption tuning.
+
+    ОСТАВА ДО STATIC ACCEPT — В РАМКИТЕ НА MVP СРОКА 06.12.2026:
+
+    [ ] Duplicate editable captions / ownership: установи и отстрани общата причина за повторени editable entries. Различавай едновременни/persistent captions и baked source text от истински duplicate editable owners. Не премахвай source pixels.
+    [ ] Actual visual text / uppercase-lowercase: запази текста и регистъра, наблюдавани в source кадрите (вкл. punctuation, когато има evidence). Transcript не определя автоматично изписването на visual captions.
+    [ ] Visual caption evidence vs transcript timing: source OCR/visual lifecycle определя какво, кога и колко дълго е видимо. Transcript остава speech/audio evidence и помощ при несигурност, не задължителна 1:1 cue схема. Поправи по-ранния общ analysis/mapping механизъм, ако там е причината; без monkey patches за конкретни думи.
+    [ ] Actual positioning: общо преобразуване на индивидуалните source visual координати към Fusion; запази composition/alignment и едновременно видимите надписи. Без hardcoded позиции.
+    [~] Визуално потвърждение на стиловете: 101 matched + 23 тестови CMD confirmations. Използвай съществуващите visual comparisons за несигурните групи; потвърди family/face, fill, outline, shadow, opacity и размер. Активна сянка/blur още не е доказана с текущите избрани стилове.
+    [ ] Final Static Visual ACCEPT: представителни captions от всяка група → един пълен render. Всички реални captions имат подходящ F09 style и правилно visual text/timing/position; един активен editable owner за всеки caption, без загуба на source pixels/cuts/audio/transitions. Ако се коригира upstream списъкът, покритието се отчита спрямо коригирания списък, а не изкуствено фиксирани 124. Припокриване с baked source text само по себе си не е дефект. Не се изисква pixel-perfect резултат.
+
+[~] 2. F09 ANIMATION APPLICATION
+    Цел: избраната реална анимация да работи видимо, без да разваля приетия static style.
+
+    [X] Реални animation кандидати и човешки избор вече съществуват.
+    [~] Bold Pop се прилага като реконструиран видим branch, не пълния native MacroOperator; source mechanism за текущия Reel е unknown. Отделно static/animation Top 3 са налични; общата приложима избрана рецепта още не е доказана.
+    [ ] Довърши общия механизъм за избраните presets (native параметри, когато се поддържат; визуално близък заместител само с owner ACCEPT). Unknown → до 3 реални кандидата с явна несигурност.
+    [ ] Visual ACCEPT: избраните анимации работят, кратките надписи остават четими, static style/timing/позиции са запазени. Без frame-perfect tuning за всяка дума.
+
+[~] 3. EDITING DNA + SMART TEMPLATE SAVE/LOAD
+    [X] Налични анализи, F09 JSON recipes и reel-specific editor_selections.json.
+    [ ] Запази всички налични анализирани слоеве + одобрените пълни style/animation recipes, asset identity, параметри и uncertainty в съществуващия Editing DNA.
+    [ ] SAVE/LOAD възстановява същите данни и избори без загуба, без повторен анализ и без ChatGPT.
+
+[~] 4. МИНИМАЛЕН ПОТРЕБИТЕЛСКИ ИНТЕРФЕЙС
+    [X] Съществуващи HTML review и PowerShell избор през Bridge.
+    [ ] Един прост интерфейс: Instagram Reel URL → Analyze → Review Top 3 → Select/Confirm (вкл. несигурни стилове) → SAVE/LOAD. Използвай съществуващите механизми; Resolve proof през същия Bridge.
+
+[ ] 5. END-TO-END GENERALIZATION + OWNER MVP ACCEPT
+    [ ] Текущият Reel минава целия процес; потвърди и свежия комбиниран Phase6 → F09 call, който засега не е проверен end-to-end. Запази Static R4.
+    [ ] Поне един различен Reel минава през същия код без Reel-specific поправки; анализ, Top 3/избор, static/animation Resolve proof и Smart Template SAVE/LOAD работят.
+    [ ] Owner приема визуалните резултати и повторното зареждане на шаблоните. Това е MVP ACCEPT, не твърдение за универсално разпознаване на всички ефекти.
+
+
+
+---
+
+## E. SMART TEMPLATE / FINISH
+
+Активните Smart Template, UI, cross-reel и owner ACCEPT задачи са в MVP задачи 3–5 по-горе. Не ги изпълнявай втори път като отделен checklist.
+
+[D] STRESS TEST AND CODE SMELL CLEANUP! OPTIMIZE SPEED EVEN FOR WEAK/NO GPU MACHINES!!! — задължително след MVP ACCEPT, не преди него. Различавай от задължителния втори Reel end-to-end тест в задача 5.
+
+## Next Layers from Content EcoSystem: 
+[LOCAL AUTO-EDIT MVP — AFTER THE GATE]
+Исторически идеи за следващия проект, не нови MVP изисквания. Минималният Video Cloner UI/SAVE/LOAD остава в задачи 3–4; SQLite/Electron не са задължителен избор.
+[D] Simple localhost web UI (browser + Python API first; Electron/desktop packaging only if needed).
+[D] Paste Reel URL -> generate/review DNA -> SAVE or DISCARD Smart Template.
+[D] Local Smart Template library (SQLite + versioned DNA + source/asset references).
+[D] Upload 1 long take or multiple scenes; optional plan/script.
+[D] Auto rough-cut: silence/ums/ahs, pauses, scene selection; REUSE auto-editor where useful.
+[D] Local B-roll search/match/place by transcript/scene context; external sourcing later.
+[D] Deterministic application: template + rough-cut + B-roll -> editable Resolve timeline/.drt via the SAME two-step API + Resolve bridge contract (HyperFrames/Remotion only when useful for actual rendering).
+[D] Preview in Resolve -> manual tweaks -> export. Exactly one bridge action per full application, never per-layer scripts or agent chatter.
+[D] Test ONE complete clip end-to-end. Then only fix what blocks usable output.
+
+---
+
+[LIBRARIES / IMPROVEMENTS — CONDITIONAL, NOT CURRENT QUEUE]
+[D] CONDITIONAL Native Resolve Fusion/Text+ macro reuse: later study ONE focused tutorial + ONE editable working macro; test parametric words/duration/position/scale/easing via existing Resolve bridge, static fallback if unsupported. Prove scripting/API compatibility before investing; no animation library now.
+[D] Caption animation/enter-exit combo library; learn from partial MP4/GIF/CSS/JS examples only if native Fusion reuse cannot cover a real Auto Editor need.
+[D] VFX/transition/SFX libraries; detect and place SFX on cuts, accents, transitions.
+[D] Camera tracking/stabilization; occlusion/mask quality only when output needs it.
+[D] Extended font/style training/corpus or additional renderer features only if current font/style authority path demonstrably cannot preserve usable evidence; never fabricate exact source fonts, opacity or gradients.
+[D] Script-writer + content-format dataset/matrix (full content system, later).
+[D] Learn from editing tutorials, project files, and partial assets (later).
+[D] Prefer native Fusion/Text+ reusable macros in Resolve when proven adequate; use OSS/HyperFrames/Remotion/custom for complex assets when actually required. OTIO only for a real second-editor need.
+[D] Reference OSS: auto-editor, PySceneDetect/TransNetV2 (fallback), WhisperX/VideoLingo (only if timing fails), resolve-autocut, easy-edit.
+[D] Other editors, hosted SaaS, heavy GPU/cloud scaling: DEFERRED until local MVP works.
+[D] User-facing QA: small preview/approval gate only; no validation framework.
+[D] Content EcoSystem: Запазвай до детайл подробностите за всяко видео след A/B testing(trial Reels) > води статистика защо това видео е успешно > прихващане на трендове > дълбоко разбиране какво гледа твоята аудитория 
