@@ -1699,6 +1699,154 @@ def _reconcile_source_visual_instances(
     return kept, {"removed_alias_ids": sorted(omitted), "trimmed_windows": trimmed}
 
 
+def _reconcile_visual_lifecycle(
+    cues: list[dict[str, object]], style_data: Mapping[str, object],
+    generic: Mapping[str, object], fps: float,
+) -> tuple[list[dict[str, object]], dict[str, object]]:
+    """Keep rendered text states tied to their direct visual evidence, not speech.
+
+    A continuous OCR region may contain successive words. A short OCR dropout
+    may also split a persistent word into multiple tracklets. Neither is a new
+    editable owner. Keep ambiguous and independently positioned states intact.
+    """
+    from statistics import median
+
+    events = {str(e.get("event_id")): e for e in style_data.get("caption_style_events") or []
+              if isinstance(e, Mapping) and (e.get("match") or {}).get("reason") == "accepted"}
+    normalize = canonical.normalize_semantic_caption_text
+    def event(cue):
+        return events.get(str(cue.get("style_evidence_id") or ""), {})
+    def reads(cue, refined=False):
+        provenance = {"accepted_direct", "accepted_refined"} if refined else {"accepted_direct"}
+        return sorted(((round(float(o["timestamp"]) * fps), canonical.norm_text(o.get("text")), o.get("bbox"))
+                      for o in event(cue).get("observations") or []
+                      if isinstance(o, Mapping) and o.get("observation_provenance") in provenance
+                      and isinstance(o.get("timestamp"), (int, float)) and o.get("text")), key=lambda r:(r[0],r[1]))
+    def positive(cue):
+        return [r for r in reads(cue) if normalize(r[1]) == normalize(cue["text"])]
+    def same_region(a, b):
+        if not all(isinstance(box, (tuple, list)) and len(box) == 4
+                   and all(isinstance(v, (float, int)) for v in box) for box in (a, b)):
+            return False
+        overlap = max(0, min(a[2], b[2])-max(a[0], b[0])) * max(0, min(a[3], b[3])-max(a[1], b[1]))
+        area = min((a[2]-a[0])*(a[3]-a[1]), (b[2]-b[0])*(b[3]-b[1]))
+        return area > 0 and overlap / area >= 0.5
+    def window(cue, start, end):
+        cue.update(start_frame=start, end_frame=end, start=start/fps, end=end/fps,
+                   duration_frames=end-start, duration=(end-start)/fps,
+                   raw={**(cue.get("raw") or {}), "timeline_start_frame": start, "timeline_end_frame": end},
+                   animation_application_skip_reason="source_visibility_window_changed")
+    def mutable(cue):
+        return not cue.get("accepted_motion_authority") and not cue.get("display_text_authority")
+    def refs(cue):
+        return set(cue.get("semantic_reference_ids") or cue.get("source_cue_ids") or [])
+    times = sorted({float(row["timestamp"]) for row in style_data.get("frame_results") or []
+                    if isinstance(row, Mapping) and isinstance(row.get("timestamp"), (int, float))})
+    cadence = max(1, round(median([b-a for a,b in zip(times,times[1:])])*fps)) if len(times)>1 else 1
+    cuts = {int(row["timeline_start_frame"]) for row in generic.get("timeline") or []
+            if isinstance(row, Mapping) and isinstance(row.get("timeline_start_frame"), int)}
+    def crosses_cut(a,b):
+        return any(a < cut <= b for cut in cuts)
+    changes, removed, merged = [], [], []
+    visual = [c for c in cues if c.get("timing_authority") == "visual_primary"]
+    # Recover a later transcript word only if a continuous region actually reads
+    # that word repeatedly after the original state, inside the fallback window.
+    for fallback in cues:
+        if fallback.get("timing_authority") != "transcript_fallback" or len(refs(fallback)) != 1:
+            continue
+        candidates = []
+        for donor in visual:
+            if not mutable(donor) or not event(donor).get("continuous_visual_identity_id"):
+                continue
+            if normalize(donor["text"]) == normalize(fallback["text"]):
+                continue
+            first = positive(donor)
+            later = [r for r in reads(donor) if normalize(r[1]) == normalize(fallback["text"])]
+            if (len({r[0] for r in first}) < 2 or len({r[0] for r in later}) < 2
+                    or first[-1][0] >= later[0][0]
+                    or not int(fallback["start_frame"])-cadence <= later[0][0] < int(fallback["end_frame"])+cadence
+                    or any(normalize(r[1]) != normalize(fallback["text"]) for r in reads(donor) if r[0] >= later[0][0])
+                    or crosses_cut(first[-1][0], later[0][0])):
+                continue
+            candidates.append((donor, first, later))
+        if len(candidates) != 1:
+            continue
+        donor, first, later = candidates[0]
+        start = later[0][0]
+        end = min(round(float(event(donor)["end"])*fps), later[-1][0]+2*cadence)
+        # A different, repeatedly observed word in the same region terminates
+        # the earlier state before the later word. Co-visible separate boxes do not.
+        boundary = start
+        for other in visual:
+            if other is donor or not positive(other):
+                continue
+            sample = positive(other)
+            if (len({r[0] for r in sample}) >= 2 and first[-1][0] < sample[0][0] < start
+                    and same_region(first[-1][2], sample[0][2])):
+                boundary = min(boundary, sample[0][0])
+        if not int(donor["start_frame"]) < boundary < int(donor["end_frame"]) or end <= start:
+            continue
+        window(donor, int(donor["start_frame"]), boundary)
+        fallback.update(text=later[0][1], timing_authority="visual_primary",
+                        semantic_reference_ids=sorted(refs(fallback)), source_cue_ids=[],
+                        style_evidence_id=donor["style_evidence_id"], visual_event_identity=donor["visual_event_identity"],
+                        visual_composition_id=donor.get("visual_composition_id"))
+        window(fallback, start, end)
+        changes.append({"id": fallback["id"], "source": donor["id"], "window": [start,end], "donor_end_frame": boundary})
+    # An accepted tracklet can still carry a wrong transcript label. Remove it
+    # only when repeated direct reads contradict that label and its semantic
+    # references are covered by a positively observed alternative (or absent).
+    visual = [c for c in cues if c.get("timing_authority") == "visual_primary"]
+    for cue in visual:
+        samples = reads(cue)
+        if (not mutable(cue) or event(cue).get("label_source") != "transcript_cue"
+                or len({r[0] for r in samples}) < 2
+                or any(_source_word_agreement(str(cue["text"]), r[1]) >= 0.45 for r in samples)):
+            continue
+        covered = set().union(*(refs(other) for other in visual if other is not cue
+                                 and len({r[0] for r in positive(other)}) >= 2))
+        if refs(cue) <= covered:
+            removed.append(str(cue["id"]))
+    kept = [c for c in cues if str(c["id"]) not in removed]
+    # Join repeated same-word states with a small OCR dropout, but only with
+    # shared references, corroborating source boxes, no cut, and no distinct
+    # positively observed text occupying that region during the gap.
+    visual = sorted((c for c in kept if c.get("timing_authority") == "visual_primary"),
+                    key=lambda c: (int(c["start_frame"]),int(c["end_frame"])))
+    for i, left in enumerate(visual):
+        if str(left["id"]) in removed or not mutable(left) or not refs(left):
+            continue
+        for right in visual[i+1:]:
+            if str(right["id"]) in removed or not mutable(right) or refs(left) != refs(right) or left["text"] != right["text"]:
+                continue
+            gap = int(right["start_frame"])-int(left["end_frame"])
+            if not 0 <= gap <= 2*cadence or crosses_cut(int(left["end_frame"])-1,int(right["start_frame"])):
+                continue
+            a = [r for r in reads(left, refined=True) if _source_word_agreement(str(left["text"]),r[1]) >= 0.65]
+            b = [r for r in reads(right, refined=True) if _source_word_agreement(str(right["text"]),r[1]) >= 0.65]
+            if not a or not b or not same_region(a[-1][2],b[0][2]) or not any(
+                    _source_word_agreement(str(left["text"]),r[1]) >= 0.8 for r in reads(left)+reads(right)):
+                continue
+            if b[0][0]-a[-1][0] > 3*cadence or any(
+                normalize(other["text"]) != normalize(left["text"]) and any(
+                    a[-1][0] < r[0] < b[0][0] and same_region(a[-1][2],r[2]) for r in positive(other))
+                for other in visual if other is not left and other is not right):
+                continue
+            # Retain the strongest region as the style/geometry owner, not
+            # necessarily the earliest (often partial) OCR fragment.
+            winner, loser = sorted((left,right), key=lambda c: (len(positive(c)), len(reads(c)), int(c["end_frame"])-int(c["start_frame"])), reverse=True)
+            window(winner,int(left["start_frame"]),max(int(left["end_frame"]),int(right["end_frame"])))
+            if loser.get("source_observed_phrase_state"):
+                winner["source_observed_phrase_state"] = True
+            removed.append(str(loser["id"]))
+            merged.append({"kept":winner["id"],"merged":loser["id"],"gap_frames":gap})
+            if loser is left:
+                break
+    return sorted((c for c in cues if str(c["id"]) not in removed),
+                  key=lambda c:(int(c["start_frame"]),int(c["end_frame"]),str(c["id"]))), {
+                      "source_state_handoffs":changes,"contradicted_or_merged_ids":removed,"persistent_state_merges":merged}
+
+
 def resolve_visual_style_authority(
     cues: Sequence[dict[str, object]], style_data: Mapping[str, object], fps: float
 ) -> tuple[dict[int, dict[str, object]], int]:
@@ -2294,10 +2442,12 @@ def prepare_textplus_authority(
             )
             cues, display_state_info = _restore_observed_display_states(cues, style_data, fps)
             visual_info.update(display_state_info)
+            cues, lifecycle_reconciliation = _reconcile_visual_lifecycle(cues, style_data, generic, fps)
+            visual_info["visual_lifecycle_reconciliation"] = lifecycle_reconciliation
             # If a generated lead and its promoted phrase merged, retain the
             # phrase's geometry authority under the surviving executable ID.
             promoted = set(expanded_states)
-            for merge in display_state_info["merged_identical_visual_states"]:
+            for merge in [*display_state_info["merged_identical_visual_states"], *lifecycle_reconciliation["persistent_state_merges"]]:
                 if merge["merged"] in promoted:
                     promoted.remove(merge["merged"])
                     promoted.add(merge["kept"])
