@@ -114,6 +114,9 @@ def _static_writes(row: dict, pair: dict) -> dict:
     writes.update(row['native_style'])
     writes.update({'Font': chosen['font_family'], 'Style': chosen['font_face'],
                    'Alpha1': float(chosen['fill_opacity_trial'])})
+    fill = row.get('source_fill', {}).get('rgb')
+    if fill is not None:
+        writes.update({key: float(v)/255 for key,v in zip(('Red1','Green1','Blue1'),fill)})
     if not writes['Font'] or not writes['Style']:
         raise ValueError('selected_font_missing')
     # Disabled effects must really be disabled, not inherited from FCPXML.
@@ -313,6 +316,189 @@ def _attach_source_size_targets(rows: list[dict], events: list[dict], fps: float
                 'source_event_id': event_id, 'frame_index': obs.get('frame_index'),
                 'timestamp': obs['timestamp'], 'observation_count': len(candidates),
                 'basis': 'exact_text_same_style_in_interval_ocr_bbox'}
+
+
+def _measure_source_fills(root: Path, reel: str, rows: list[dict], groups: dict, fps: float) -> dict:
+    """Refine per-caption solid fill from existing OCR regions, without another OCR pass.
+
+    Reuse F09 glyph rendering/mask comparison; a dark, light or chromatic pixel
+    cluster competes on shape, never on brightness or saturation preference.
+    A failed/ambiguous match leaves the legacy estimate explicitly unverified.
+    Runs in the existing configured OCR Python, not Resolve's Python.
+    """
+    from difflib import SequenceMatcher
+    import cv2
+    import numpy as np
+    detector = _load('vc_f09_existing_glyph_detector', root / 'scripts/analysis/detect_caption_font_candidates.py')
+    analysis = _json(root / 'data' / reel / 'analysis' / f'{reel}_caption_style.json')
+    events = analysis['caption_style_events']
+    source = root / 'input' / f'{reel}.mp4'
+    cap = cv2.VideoCapture(str(source))
+    cv2.setNumThreads(1)
+    source_fps = cap.get(cv2.CAP_PROP_FPS)
+    width, height = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    if not cap.isOpened() or not isfinite(source_fps) or source_fps <= 0 or min(width, height) <= 0:
+        cap.release()
+        raise ValueError('source_video_unavailable_for_fill_measurement')
+    if (width, height) != (analysis['video_info']['width'], analysis['video_info']['height']):
+        cap.release()
+        raise ValueError('source_video_geometry_differs_from_caption_analysis')
+
+    def palette(crop, hint):
+        # Quantized observed RGB clusters, deterministic; no preferred color family.
+        pixels = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB).reshape(-1, 3)
+        q = pixels.astype(np.int32) // 24
+        keys = q[:, 0]*121 + q[:, 1]*11 + q[:, 2]
+        counts = np.bincount(keys, minlength=1331)
+        colors = []
+        for k in np.argsort(-counts, kind='stable')[:16]:
+            if counts[k] == 0:
+                break
+            c = np.median(pixels[keys == k], axis=0).astype(int)
+            if all(np.linalg.norm(c - other) >= 35 for other in colors):
+                colors.append(c)
+        if hint is not None and all(np.linalg.norm(np.asarray(hint)-c) >= 20 for c in colors):
+            colors.append(np.asarray(hint))
+        return colors
+
+    def observations(row):
+        start, end = row['start_frame']/fps, (row['start_frame']+row['duration'])/fps
+        token = _norm(row['text'])
+        candidates = []
+        for event in events:
+            # Only the same observed event text in the current caption interval.
+            # OCR spelling variation can be admitted, but partial-word fragments cannot.
+            if _norm(event.get('text') or '') != token:
+                continue
+            for obs in event.get('observations', []):
+                t = float(obs['timestamp'])
+                observed = _norm(obs.get('text') or '')
+                if not token or not start <= t < end or SequenceMatcher(None, observed, token).ratio() < .72 or len(observed) < .75*len(token):
+                    continue
+                b = detector.valid_bbox(obs.get('bbox'), width, height)
+                if not b:
+                    continue
+                x1,y1,x2,y2 = b
+                distance = hypot(row['center'][0]-(x1+x2)/(2*width), row['center'][1]-(1-(y1+y2)/(2*height)))
+                candidates.append((obs,event,b,distance))
+        if not candidates:
+            return []
+        nearest = min(v[3] for v in candidates)
+        candidates = [v for v in candidates if v[3] <= nearest + .05]
+        candidates.sort(key=lambda v: (-float(v[0].get('caption_score', 0)), v[3], float(v[0]['timestamp'])))
+        selected, seen = [], set()
+        for obs,event,b,distance in candidates:
+            frame_index = round(float(obs['timestamp'])*source_fps)
+            if frame_index in seen or not 0 <= frame_index < int(cap.get(cv2.CAP_PROP_FRAME_COUNT)):
+                continue
+            seen.add(frame_index)
+            selected.append((frame_index,obs,event,b))
+        if len(selected) > 3:
+            # Quality first, then sample other parts of the visible interval.
+            ordered = sorted(selected, key=lambda v:v[0])
+            selected = list({v[0]:v for v in [selected[0],ordered[0],ordered[-1]]}.values())
+            if len(selected) < 3:
+                selected.extend(v for v in ordered if v[0] not in {x[0] for x in selected} and len(selected)<3)
+        return selected
+
+    # Decode the source once in frame order. Keep only small OCR crops, not
+    # whole frames, and avoid expensive repeated seeks through the same GOP.
+    targets = {str(row['ordinal']):observations(row) for row in rows}
+    requests = {}
+    for ordinal, items in targets.items():
+        for index,obs,event,b in items:
+            requests.setdefault(index,[]).append((ordinal,b))
+    crops = {}
+    for index in range(max(requests,default=-1)+1):
+        if not cap.grab():
+            break
+        if index not in requests:
+            continue
+        ok,frame = cap.retrieve()
+        if not ok or frame is None:
+            continue
+        for ordinal,b in requests[index]:
+            x1,y1,x2,y2 = b
+            crop = frame[y1:y2,x1:x2]
+            h,w = crop.shape[:2]
+            factor = min(1., 80/h, 360/w)
+            if factor < 1:
+                crop = cv2.resize(crop,(max(3,round(w*factor)),max(3,round(h*factor))),interpolation=cv2.INTER_AREA)
+            crops[(ordinal,index)] = crop.copy()
+
+    def measure(row):
+        chosen = groups[row['style_id']]['static']['candidate']['selected_recipe_px']
+        face = {'path': chosen['font_file'], 'index': chosen.get('font_index', 0),
+                'reference_variable_weight': chosen.get('font_variable_weight'),
+                'variable_axes': groups[row['style_id']]['static']['candidate'].get('font_source', {}).get('variable_axes', [])}
+        fallback = {'basis': 'legacy_fcpxml_fill_unverified', 'source_observation_count': 0}
+        samples, seen = [], set()
+        for frame_index,obs,event,b in targets[str(row['ordinal'])]:
+            crop = crops.get((str(row['ordinal']),frame_index))
+            if crop is None:
+                continue
+            seen.add(frame_index)
+            h,w = crop.shape[:2]
+            rendered = detector.render_mask(face, row['text'], (w,h), round(h*.88), (0,0,w,h), 0)
+            if rendered is None:
+                continue
+            rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+            hint = detector.parse_hex_color((event.get('colors') or {}).get('fill'))
+            ranked = []
+            for color in palette(crop, hint):
+                mask = detector.largest_reasonable_components(detector.color_distance_mask(crop, [color.tolist()], 38))
+                if not detector.source_mask_usable(mask, (0,0,w,h)):
+                    continue
+                metric = detector.mask_score(mask, rendered)
+                pixels = rgb[mask>0]
+                if len(pixels) < 12:
+                    continue
+                fill = np.median(pixels,axis=0).astype(int).tolist()
+                ranked.append((metric['score'], metric.get('iou',0), fill))
+            ranked.sort(reverse=True)
+            if ranked:
+                score,iou,fill = ranked[0]
+                other = next((v[0] for v in ranked[1:] if hypot(*[a-b for a,b in zip(fill,v[2])]) > 50), 0.)
+                margin = score-other
+                if score >= .58 and iou >= .25 and margin >= .035:
+                    samples.append({'rgb':fill, 'shape_score':score, 'iou':iou, 'color_margin':round(margin,6),
+                                    'source_event_id':event.get('event_id'), 'source_frame':frame_index,
+                                    'timestamp':obs['timestamp']})
+        fallback['source_observation_count'] = len(seen)
+        fallback['qualified_samples'] = len(samples)
+        if not samples:
+            return fallback
+        # Consensus among real pixel measurements. If the color changes during
+        # animation or competing candidates remain, don't fabricate one exact color.
+        clusters = [[b for b in samples if hypot(*[x-y for x,y in zip(a['rgb'],b['rgb'])]) <= 50] for a in samples]
+        best = max(clusters,key=lambda c:(len(c),sum(v['shape_score'] for v in c)))
+        if len(best) <= len(samples)/2 or (len(best)<2 and not (best[0]['shape_score']>=.70 and best[0]['color_margin']>=.08)):
+            return fallback
+        return {'basis':'source_pixel_glyph_shape_fill_estimate', 'rgb':np.median([v['rgb'] for v in best],axis=0).astype(int).tolist(),
+                'source_observation_count':len(seen), 'qualified_samples':len(samples), 'support':best}
+    try:
+        return {str(row['ordinal']):measure(row) for row in rows}
+    finally:
+        cap.release()
+
+
+def _source_fills_from_ocr_python(root: Path, reel: str, rows: list[dict], groups: dict, fps: float) -> dict:
+    """Use the same local interpreter as the existing F09 matcher."""
+    import subprocess
+    import sys
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from video_cloner.config import RuntimeConfig
+    config = RuntimeConfig.load(root)
+    request = {'root':str(root), 'reel':reel, 'rows':rows, 'groups':groups, 'fps':fps}
+    proc = subprocess.run([str(config.python_ocr), str(Path(__file__).resolve()), '--measure-source-fills'],
+                          input=json.dumps(request), capture_output=True, text=True, encoding='utf-8', cwd=str(root))
+    if proc.returncode != 0:
+        raise RuntimeError(f'source_fill_measurement_failed:{proc.stderr[-1500:]}')
+    result = json.loads(proc.stdout)
+    if set(result) != {str(r['ordinal']) for r in rows}:
+        raise RuntimeError('source_fill_measurement_incomplete')
+    return result
 
 
 def _native_text_bounds(text: Any, frame: int, width: int, height: int) -> tuple[float, float]:
@@ -535,6 +721,8 @@ def _configure_caption(flash: Any, item: Any, row: dict, recipe: dict,
                 'fusion_size_from_oss002': round(writes['Size'], 6),
                 'size_fit': size_fit,
                 'per_caption_color': True,
+                'source_fill': row.get('source_fill'),
+                'applied_fill_rgb': [round(writes[k]*255) for k in ('Red1','Green1','Blue1')],
                 'group_outline_enabled': bool(writes['Enabled2']),
                 'group_shadow_enabled': bool(writes['Enabled3']),
                 'shadow_blur_applied': False,
@@ -613,6 +801,11 @@ def run(resolve: Any, context: dict) -> dict:
             for row in selected_rows:
                 row['frame_height'] = counts['height']
             _attach_source_size_targets(selected_rows, events, fps, counts['width'], counts['height'])
+            fills = _source_fills_from_ocr_python(root, reel, selected_rows, selections['groups'], fps)
+            for row in selected_rows:
+                row['source_fill'] = fills[str(row['ordinal'])]
+            result['static_color_policy'] = 'source_glyph_pixel_estimate_with_explicit_legacy_fallback'
+            result['color_fit_counts'] = dict(Counter(v['basis'] for v in fills.values()))
         flash = _load('vc_f09_flash', MODULE_DIR / 'advanced_transition_flash_application_v1.py')
         phase6 = _load('vc_f09_phase6', MODULE_DIR / 'video_cloner_phase6_textplus_application.py')
         native_rep = _load('vc_f09_oss002', MODULE_DIR / 'oss002_oss_animation_representative_batch.py')
@@ -710,6 +903,8 @@ def run(resolve: Any, context: dict) -> dict:
         if not manager.SaveProject():
             raise RuntimeError('save_project_failed')
         if static_only:
+            result['color_fits'] = [{'ordinal': a['ordinal'], 'text': a['text'], 'style_id': a['style_id'],
+                                     'applied_fill_rgb': a['applied_fill_rgb'], **a['source_fill']} for a in applied]
             result['size_fit_counts'] = dict(Counter(a['size_fit']['basis'] for a in applied))
             result['size_fits'] = [{'ordinal': a['ordinal'], 'text': a['text'], 'style_id': a['style_id'], **a['size_fit']} for a in applied]
         result.update({'ok': True, 'applied': len(applied), 'skipped': counts['skipped'],
@@ -736,3 +931,12 @@ def run(resolve: Any, context: dict) -> dict:
         except Exception:
             result['failures'].append('current_timeline_restore_failed'); result['ok'] = False
     return result
+
+
+if __name__ == "__main__":
+    import sys
+    if sys.argv[1:] != ["--measure-source-fills"]:
+        raise SystemExit("Use the existing Resolve Bridge to apply captions.")
+    request = json.load(sys.stdin)
+    request["root"] = Path(request["root"])
+    print(json.dumps(_measure_source_fills(**request), ensure_ascii=True))
