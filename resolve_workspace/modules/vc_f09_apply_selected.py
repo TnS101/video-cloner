@@ -316,6 +316,34 @@ def _attach_source_size_targets(rows: list[dict], events: list[dict], fps: float
                 'source_event_id': event_id, 'frame_index': obs.get('frame_index'),
                 'timestamp': obs['timestamp'], 'observation_count': len(candidates),
                 'basis': 'exact_text_same_style_in_interval_ocr_bbox'}
+            row['source_position_target'] = {
+                'bbox_xyxy_px': list(map(float, obs['bbox'])),
+                'source_event_id': event_id, 'timestamp': obs['timestamp'],
+                'basis': 'same_exact_text_observation_as_native_size_target',
+            }
+    # Do not assign one visual identity to two overlapping editable titles of
+    # the same text. Retain only the position claim nearest the existing
+    # placement; the losing caption remains unverified, not deleted or moved.
+    claims = [r for r in rows if r.get('source_position_target')]
+    def distance(r):
+        x1, y1, x2, y2 = r['source_position_target']['bbox_xyxy_px']
+        return hypot((x1+x2)/2-r['center'][0]*width,
+                     height-(y1+y2)/2-r['center'][1]*height)
+    accepted = []
+    for row in sorted(claims, key=lambda r: (distance(r), r['ordinal'])):
+        target = row['source_position_target']
+        event_id = target['source_event_id']
+        conflict = any(event_id is not None and
+                       event_id == other['source_position_target']['source_event_id'] and
+                       _norm(row['text']) == _norm(other['text']) and
+                       row['start_frame'] < other['start_frame']+other['duration'] and
+                       other['start_frame'] < row['start_frame']+row['duration']
+                       for other in accepted)
+        if conflict:
+            row['position_fallback_reason'] = 'shared_source_event_with_overlapping_editable_caption'
+            del row['source_position_target']
+        else:
+            accepted.append(row)
 
 
 def _measure_source_fills(root: Path, reel: str, rows: list[dict], groups: dict, fps: float) -> dict:
@@ -501,7 +529,7 @@ def _source_fills_from_ocr_python(root: Path, reel: str, rows: list[dict], group
     return result
 
 
-def _native_text_bounds(text: Any, frame: int, width: int, height: int) -> tuple[float, float]:
+def _native_text_rect(text: Any, frame: int, width: int, height: int) -> tuple[float, float, float, float]:
     out = text.FindMainOutput(1)
     if out is None:
         raise ValueError('missing_text_output')
@@ -512,9 +540,14 @@ def _native_text_bounds(text: Any, frame: int, width: int, height: int) -> tuple
         raise ValueError('unexpected_native_bounds')
     l, b, r, t = map(float, bounds)
     w, h = r-l, t-b
-    if not (isfinite(w) and isfinite(h) and 0 < w < width and 0 < h < height):
+    if not (all(isfinite(v) for v in (l,b,r,t)) and 0 < w < width and 0 < h < height):
         raise ValueError('empty_full_frame_or_invalid_native_bounds')
-    return w, h
+    return l, b, r, t
+
+
+def _native_text_bounds(text: Any, frame: int, width: int, height: int) -> tuple[float, float]:
+    l,b,r,t = _native_text_rect(text, frame, width, height)
+    return r-l, t-b
 
 
 def _fit_static_size(flash: Any, text: Any, comp: Any, row: dict, seed: float,
@@ -561,6 +594,59 @@ def _fit_static_size(flash: Any, text: Any, comp: Any, row: dict, seed: float,
         _write(flash, text, 'Size', size, row['ordinal'])
         result['final_fusion_size'] = size
     result['basis'] = basis
+    return result
+
+
+def _fit_static_position(text: Any, comp: Any, row: dict, center: list[float],
+                         style_writer: Any) -> dict:
+    """Translate the native glyph bounds, after sizing, to source OCR center.
+
+    Source boxes are top-left XYXY; Fusion DoD is bottom-left LBRT. This is
+    static placement only, not a reconstruction of source position animation.
+    """
+    target = row.get('source_position_target')
+    result = {'basis': 'legacy_fcpxml_position_unverified', 'source_target': target,
+              'seed_center': list(center), 'final_center': list(center)}
+    if target is None:
+        result['reason'] = row.get('position_fallback_reason', 'no_exact_in_interval_source_observation')
+        return result
+    width, height = row['frame_width'], row['frame_height']
+    frame = int((comp.GetAttrs() or {}).get('COMPN_RenderStart', 0)) + row['duration']//2
+    x1,y1,x2,y2 = target['bbox_xyxy_px']
+    tx,ty = (x1+x2)/2, height-(y1+y2)/2
+    result['target_center_px_bottom_left'] = [tx,ty]
+    try:
+        l,b,r,t = _native_text_rect(text, frame, width, height)
+    except Exception as exc:
+        result['reason'] = f'native_measurement_failed:{type(exc).__name__}:{exc}'
+        return result
+    cx,cy = (l+r)/2, (b+t)/2
+    dx,dy = tx-cx,ty-cy
+    error = hypot(dx,dy)
+    result.update(native_before_lbrt=[l,b,r,t], error_before_px=error)
+    if error <= 1:
+        result.update(basis='native_dod_already_at_source_center', native_after_lbrt=[l,b,r,t], error_after_px=error)
+        return result
+    proposed = [center[0]+dx/width, center[1]+dy/height]
+    if not all(0 <= v <= 1 for v in proposed):
+        result['reason'] = 'corrected_anchor_outside_normalized_frame'
+        return result
+    # Use the same proven point-input setter, with the composition unlocked.
+    try:
+        style_writer(text, {'Center': proposed})
+        al,ab,ar,at = _native_text_rect(text, frame, width, height)
+        after_error = hypot(tx-(al+ar)/2, ty-(ab+at)/2)
+        # A pure translation must not resize text or increase position error.
+        # Allow raster rounding at the native bounds, not arbitrary offsets.
+        if after_error >= error or abs((ar-al)-(r-l)) > 2 or abs((at-ab)-(t-b)) > 2:
+            raise ValueError('native_translation_did_not_preserve_geometry_or_improve_position')
+    except Exception as exc:
+        # Restore the accepted anchor if the new native position cannot be verified.
+        style_writer(text, {'Center': list(center)})
+        result['reason'] = f'position_correction_reverted:{type(exc).__name__}:{exc}'
+        return result
+    result.update(basis='native_dod_translated_to_source_ocr_center', final_center=proposed,
+                  native_after_lbrt=[al,ab,ar,at], error_after_px=after_error)
     return result
 
 
@@ -692,6 +778,9 @@ def _configure_caption(flash: Any, item: Any, row: dict, recipe: dict,
         size_fit = None
         if static_only and group_scales is not None:
             size_fit = _fit_static_size(flash, text, comp, row, writes['Size'], group_scales)
+        position_fit = None
+        if static_only:
+            position_fit = _fit_static_position(text, comp, row, writes['Center'], oss002_style_writer)
         if not static_only:
             connect_graph()
         if static_only:
@@ -720,6 +809,7 @@ def _configure_caption(flash: Any, item: Any, row: dict, recipe: dict,
                 'source_fcpxml_size': row['source_fcp_font_size'],
                 'fusion_size_from_oss002': round(writes['Size'], 6),
                 'size_fit': size_fit,
+                'position_fit': position_fit,
                 'per_caption_color': True,
                 'source_fill': row.get('source_fill'),
                 'applied_fill_rgb': [round(writes[k]*255) for k in ('Red1','Green1','Blue1')],
@@ -905,6 +995,8 @@ def run(resolve: Any, context: dict) -> dict:
         if static_only:
             result['color_fits'] = [{'ordinal': a['ordinal'], 'text': a['text'], 'style_id': a['style_id'],
                                      'applied_fill_rgb': a['applied_fill_rgb'], **a['source_fill']} for a in applied]
+            result['position_fit_counts'] = dict(Counter(a['position_fit']['basis'] for a in applied))
+            result['position_fits'] = [{'ordinal': a['ordinal'], 'text': a['text'], 'style_id': a['style_id'], **a['position_fit']} for a in applied]
             result['size_fit_counts'] = dict(Counter(a['size_fit']['basis'] for a in applied))
             result['size_fits'] = [{'ordinal': a['ordinal'], 'text': a['text'], 'style_id': a['style_id'], **a['size_fit']} for a in applied]
         result.update({'ok': True, 'applied': len(applied), 'skipped': counts['skipped'],
