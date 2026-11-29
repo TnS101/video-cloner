@@ -398,6 +398,8 @@ def render_visual_compositions(
                 cue["visual_event_identity"] = visual_identity
             if token.get("accepted_motion_authority"):
                 cue["accepted_motion_authority"] = dict(token["accepted_motion_authority"])
+            if token.get("display_text_authority"):
+                cue["display_text_authority"] = token["display_text_authority"]
             if token.get("static_style"):
                 cue["static_style"] = dict(token["static_style"])
             cues.append(cue)
@@ -419,6 +421,127 @@ def render_visual_compositions(
         "semantic_coverage_exact": reference_ids == expected,
         "lane_allocation": lane_allocation,
     }
+
+
+def _restore_observed_display_states(
+    cues: list[dict[str, object]], style_data: Mapping[str, object], fps: float,
+) -> tuple[list[dict[str, object]], dict[str, object]]:
+    """Use direct source reads for display, not the transcript's casing.
+
+    Semantic IDs remain references. Only repeated, complete readings of the
+    same words in the cue's own source region can replace its display text.
+    Identical adjacent states from that same region are one editable title.
+    """
+    from collections import Counter
+    import re
+
+    def words(value: object) -> tuple[str, ...]:
+        return tuple(re.findall(r"\w+(?:['’]\w+)*", str(value or "").casefold().replace("’", "'")))
+
+    events = {str(e.get("event_id")): e for e in style_data.get("caption_style_events") or []
+              if isinstance(e, Mapping) and (e.get("match") or {}).get("reason") == "accepted"}
+    changed = []
+    for cue in cues:
+        event = events.get(str(cue.get("style_evidence_id") or ""))
+        if (cue.get("timing_authority") != "visual_primary" or not event
+                or cue.get("display_text_authority")):
+            continue
+        target = words(cue["text"])
+        if not target:
+            continue
+        # Count distinct source frames, not aliases or transcript-derived labels.
+        samples = {}
+        for row in event.get("observations") or []:
+            if not isinstance(row, Mapping) or not isinstance(row.get("timestamp"), (float, int)):
+                continue
+            if row.get("observation_provenance") != "accepted_direct":
+                continue
+            frame = round(float(row["timestamp"]) * fps)
+            if not int(cue["start_frame"]) <= frame < int(cue["end_frame"]):
+                continue
+            observed = canonical.norm_text(row.get("text"))
+            if words(observed) == target:
+                samples[row.get("frame_index", row["timestamp"])] = observed
+        votes = Counter(samples.values())
+        if not votes:
+            continue
+        observed, count = votes.most_common(1)[0]
+        if count >= 2 and count * 2 > len(samples) and observed != cue["text"]:
+            changed.append({"id": cue["id"], "before": cue["text"], "after": observed,
+                            "source_read_count": count})
+            cue["text"] = observed
+
+    # Never collapse separate OCR regions, even if they show the same words.
+    # Co-visible repeated words are legitimate composition elements.
+    states = {}
+    kept = []
+    merged = []
+    for cue in sorted(cues, key=lambda c: (int(c["start_frame"]), int(c["end_frame"]), str(c["id"]))):
+        identity = cue.get("visual_event_identity")
+        evidence = cue.get("style_evidence_id")
+        if (cue.get("timing_authority") != "visual_primary" or not identity or not evidence
+                or cue.get("accepted_motion_authority") or cue.get("display_text_authority")):
+            kept.append(cue)
+            continue
+        key = (identity, evidence, cue["text"], tuple(cue.get("semantic_reference_ids") or []),
+               cue.get("visual_composition_id"))
+        previous = states.get(key)
+        if (previous is not None and int(cue["start_frame"]) <= int(previous["end_frame"])
+                and previous.get("static_style") == cue.get("static_style")):
+            end = max(int(previous["end_frame"]), int(cue["end_frame"]))
+            previous["end_frame"] = end
+            previous["end"] = end / fps
+            previous["duration_frames"] = end - int(previous["start_frame"])
+            previous["duration"] = previous["duration_frames"] / fps
+            previous["raw"] = {**(previous.get("raw") or {}), "timeline_end_frame": end}
+            if cue.get("source_observed_phrase_state"):
+                previous["source_observed_phrase_state"] = True
+            previous["animation_application_skip_reason"] = "source_phrase_state_changed"
+            merged.append({"kept": previous["id"], "merged": cue["id"]})
+            continue
+        states[key] = cue
+        kept.append(cue)
+    # A continuous, repeatedly read source phrase may outlive the projected
+    # transcript word. Extend only through actual matching observations in
+    # that very region, never across a different text state or a new tracklet.
+    extended = []
+    for cue in kept:
+        event = events.get(str(cue.get("style_evidence_id") or ""))
+        if (cue.get("timing_authority") != "visual_primary" or not event
+                or cue.get("accepted_motion_authority") or cue.get("display_text_authority")
+                or not cue.get("source_observed_phrase_state")):
+            continue
+        target = words(cue["text"])
+        start, end = int(cue["start_frame"]), int(cue["end_frame"])
+        reads = sorted((round(float(row["timestamp"]) * fps), words(row.get("text")))
+                       for row in event.get("observations") or []
+                       if isinstance(row, Mapping) and row.get("observation_provenance") == "accepted_direct"
+                       and isinstance(row.get("timestamp"), (float, int)))
+        if not any(start <= frame < end and text == target for frame, text in reads):
+            continue
+        later = []
+        for frame, text in reads:
+            if frame < end:
+                continue
+            if text != target:
+                break
+            later.append(frame)
+        if len(set(later)) < 2:
+            continue
+        new_end = min(round(float(event["end"]) * fps), max(later) + 1)
+        if new_end <= end or any(other is not cue
+                and other.get("visual_event_identity") == cue.get("visual_event_identity")
+                and int(other["start_frame"]) < new_end and int(other["end_frame"]) > end
+                for other in kept):
+            continue
+        cue.update(end_frame=new_end, end=new_end / fps, duration_frames=new_end - start,
+                   duration=(new_end - start) / fps,
+                   raw={**(cue.get("raw") or {}), "timeline_end_frame": new_end},
+                   animation_application_skip_reason="source_visibility_window_changed")
+        extended.append({"id": cue["id"], "before": end, "after": new_end})
+    kept.sort(key=lambda c: (int(c["start_frame"]), int(c["end_frame"]), str(c["id"])))
+    return kept, {"source_display_text_changes": changed, "merged_identical_visual_states": merged,
+                  "source_phrase_windows_extended": extended}
 
 
 def _prefer_source_visible_phrases(
@@ -2169,6 +2292,16 @@ def prepare_textplus_authority(
             visual_info["exclusive_phrase_handoffs_trimmed"] = _trim_exclusive_phrase_handoffs(
                 cues, style_data, fps
             )
+            cues, display_state_info = _restore_observed_display_states(cues, style_data, fps)
+            visual_info.update(display_state_info)
+            # If a generated lead and its promoted phrase merged, retain the
+            # phrase's geometry authority under the surviving executable ID.
+            promoted = set(expanded_states)
+            for merge in display_state_info["merged_identical_visual_states"]:
+                if merge["merged"] in promoted:
+                    promoted.remove(merge["merged"])
+                    promoted.add(merge["kept"])
+            visual_info["source_observed_phrase_state_ids"] = sorted(promoted)
             visual_info["render_token_count"] = sum(
                 cue.get("timing_authority") == "visual_primary" for cue in cues
             )

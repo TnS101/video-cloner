@@ -12,7 +12,8 @@ import re
 import traceback
 from collections import Counter
 from fractions import Fraction
-from math import hypot, log, sin, pi
+from math import hypot, log, sin, pi, sqrt, isfinite
+from statistics import median
 from pathlib import Path
 from typing import Any
 import xml.etree.ElementTree as ET
@@ -107,7 +108,8 @@ def _static_writes(row: dict, pair: dict) -> dict:
     The existing OSS002 mapping is retained for geometry. Effect widths remain
     approximate until the actual Resolve render is reviewed.
     """
-    chosen = pair['static']['candidate']['selected_recipe_px']
+    candidate = pair['static']['candidate']
+    chosen = candidate['selected_recipe_px']
     writes = {'StyledText': row['text'], 'UseFrameFormatSettings': 1}
     writes.update(row['native_style'])
     writes.update({'Font': chosen['font_family'], 'Style': chosen['font_face'],
@@ -115,7 +117,14 @@ def _static_writes(row: dict, pair: dict) -> dict:
     if not writes['Font'] or not writes['Style']:
         raise ValueError('selected_font_missing')
     # Disabled effects must really be disabled, not inherited from FCPXML.
-    outline = float(chosen['outline_width_px_trial'])
+    # A trial recipe is not evidence of a source outline. Require both the
+    # existing F09 source-edge gate and an associated per-caption observation.
+    outline_gate = candidate.get('effect_presence_gate', {}).get('outline', {})
+    outline = float(chosen['outline_width_px_trial']) if (
+        outline_gate.get('enabled') is True
+        and outline_gate.get('source_status') == 'possible_symmetric_dark_fringe'
+        and row.get('source_outline_detected') is True
+    ) else 0.0
     shadow_alpha = float(chosen['shadow_opacity_trial'])
     for key in list(writes):
         if key.endswith(('2', '3')):
@@ -247,6 +256,21 @@ def plan_titles(root: Path, selections: dict, fcpxml: Path, approvals: dict | No
                 raise ValueError(f'invalid_confirmed_style:{confirmed}')
             row['style_id'] = confirmed
             row['status'] = 'owner_confirmed_fallback'
+    for row in rows:
+        # No legacy FCPXML stroke or guessed style assignment authorizes an outline.
+        start = row['start_frame'] / frame_rate
+        end = (row['start_frame'] + row['duration']) / frame_rate
+        observed = [event for event in events
+                    if row['status'] == 'matched'
+                    and event.get('style_profile_id') == row['style_id']
+                    and _norm(event.get('text') or '') == _norm(row['text'])
+                    and any((obs.get('text') or '').strip() == row['text'].strip()
+                            and start <= float(obs['timestamp']) < end
+                            for obs in event.get('observations', []))]
+        row['source_outline_detected'] = bool(observed) and all(
+            event.get('stroke', {}).get('enabled') is True
+            and float(event.get('stroke', {}).get('width_px_estimate') or 0) > 0
+            for event in observed)
     applied = sum(bool(row['style_id']) for row in rows)
     return rows, {"total": len(rows), "matched": reason["matched"],
                   "owner_confirmed": applied - reason['matched'], "ready": applied,
@@ -254,6 +278,104 @@ def plan_titles(root: Path, selections: dict, fcpxml: Path, approvals: dict | No
                   "width": width, "height": height}
 
 
+
+
+def _attach_source_size_targets(rows: list[dict], events: list[dict], fps: float,
+                                width: int, height: int) -> None:
+    """Use existing exact-text, same-style OCR observations in the caption interval.
+
+    OCR bounds are approximate visual evidence, not nominal font size or a glyph mask.
+    Never borrow geometry from a different occurrence of the same word.
+    """
+    for row in rows:
+        start = row['start_frame'] / fps
+        end = start + row['duration'] / fps
+        candidates = []
+        for event in events:
+            if event.get('style_profile_id') != row['style_id'] or _norm(event.get('text') or '') != _norm(row['text']):
+                continue
+            for obs in event.get('observations', []):
+                if (obs.get('text') or '').strip() != row['text'].strip():
+                    continue
+                t = float(obs['timestamp'])
+                b = obs.get('bbox')
+                if not (start <= t < end and b and len(b) == 4):
+                    continue
+                x1, y1, x2, y2 = map(float, b)
+                if not (0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height):
+                    continue
+                candidates.append((obs, event.get('event_id'), x2-x1, y2-y1))
+        if candidates:
+            # Same selection principle as the successful native measurement probe.
+            obs, event_id, w, h = max(candidates, key=lambda c: (
+                c[0].get('caption_score', 0), -abs(float(c[0]['timestamp'])-(start+end)/2)))
+            row['source_size_target'] = {'width_px': w, 'height_px': h,
+                'source_event_id': event_id, 'frame_index': obs.get('frame_index'),
+                'timestamp': obs['timestamp'], 'observation_count': len(candidates),
+                'basis': 'exact_text_same_style_in_interval_ocr_bbox'}
+
+
+def _native_text_bounds(text: Any, frame: int, width: int, height: int) -> tuple[float, float]:
+    out = text.FindMainOutput(1)
+    if out is None:
+        raise ValueError('missing_text_output')
+    bounds = out.GetDoD(frame)
+    if isinstance(bounds, dict):
+        bounds = [bounds[k] for k in (1, 2, 3, 4)]
+    if not isinstance(bounds, (list, tuple)) or len(bounds) != 4:
+        raise ValueError('unexpected_native_bounds')
+    l, b, r, t = map(float, bounds)
+    w, h = r-l, t-b
+    if not (isfinite(w) and isfinite(h) and 0 < w < width and 0 < h < height):
+        raise ValueError('empty_full_frame_or_invalid_native_bounds')
+    return w, h
+
+
+def _fit_static_size(flash: Any, text: Any, comp: Any, row: dict, seed: float,
+                     group_scales: dict) -> dict:
+    """Measure the selected font in Fusion, then adjust size with aspect ratio intact."""
+    target = row.get('source_size_target')
+    group = row['style_id']
+    result = {'seed_fusion_size': seed, 'final_fusion_size': seed, 'source_target': target}
+    if target is not None:
+        frame = int((comp.GetAttrs() or {}).get('COMPN_RenderStart', 0)) + row['duration']//2
+        try:
+            w, h = _native_text_bounds(text, frame, row['frame_width'], row['frame_height'])
+        except Exception as exc:
+            result['measurement_error'] = f'{type(exc).__name__}: {exc}'
+        else:
+            # Equal relative weight to width and height: minimizes squared log errors
+            # without independently stretching either axis or guessing renderer units.
+            ratio = sqrt((target['width_px']/w) * (target['height_px']/h))
+            size = seed * ratio
+            _write(flash, text, 'Size', size, row['ordinal'])
+            result.update(basis='native_dod_fit_to_source_ocr_bounds', final_fusion_size=size,
+                          native_before_px=[w,h], measured_scale=ratio)
+            try:
+                after = _native_text_bounds(text, frame, row['frame_width'], row['frame_height'])
+                result['native_after_px'] = list(after)
+                result['width_ratio_after'] = after[0]/target['width_px']
+                result['height_ratio_after'] = after[1]/target['height_px']
+                # Only use actual observed size response as evidence for fallback.
+                if abs(log(after[0]/w)-log(ratio)) < .25 and abs(log(after[1]/h)-log(ratio)) < .25:
+                    group_scales.setdefault(group, []).append(ratio)
+            except Exception as exc:
+                result['post_measurement_error'] = f'{type(exc).__name__}: {exc}'
+            return result
+    # No trustworthy matching observation: preserve the individual old size
+    # proportions, using only calibration learned in this same run. Not measured.
+    factors = group_scales.get(group, [])
+    if factors:
+        basis = 'estimated_from_same_style_native_calibration'
+    else:
+        factors = [v for values in group_scales.values() for v in values]
+        basis = 'estimated_from_all_styles_native_calibration' if factors else 'unmeasured_legacy_seed'
+    if factors:
+        size = seed * median(factors)
+        _write(flash, text, 'Size', size, row['ordinal'])
+        result['final_fusion_size'] = size
+    result['basis'] = basis
+    return result
 
 
 def _name(obj: Any) -> str:
@@ -340,7 +462,8 @@ def _write(flash: Any, tool: Any, key: str, value: Any, ordinal: int) -> None:
 
 
 def _configure_caption(flash: Any, item: Any, row: dict, recipe: dict,
-                       oss002_style_writer: Any, static_only: bool = False) -> dict:
+                       oss002_style_writer: Any, static_only: bool = False,
+                       group_scales: dict | None = None) -> dict:
     ordinal = row['ordinal']
     comp, ci = flash.get_or_create_comp(item)
     if comp is None:
@@ -380,6 +503,9 @@ def _configure_caption(flash: Any, item: Any, row: dict, recipe: dict,
         # Its input semantics include Text+ shading elements 1/2/3 and point inputs.
         oss002_style_writer(text, writes)
 
+        size_fit = None
+        if static_only and group_scales is not None:
+            size_fit = _fit_static_size(flash, text, comp, row, writes['Size'], group_scales)
         if not static_only:
             connect_graph()
         if static_only:
@@ -407,6 +533,7 @@ def _configure_caption(flash: Any, item: Any, row: dict, recipe: dict,
                                                 'native_curves_clamped_to_readable_minima'),
                 'source_fcpxml_size': row['source_fcp_font_size'],
                 'fusion_size_from_oss002': round(writes['Size'], 6),
+                'size_fit': size_fit,
                 'per_caption_color': True,
                 'group_outline_enabled': bool(writes['Enabled2']),
                 'group_shadow_enabled': bool(writes['Enabled3']),
@@ -480,6 +607,12 @@ def run(resolve: Any, context: dict) -> dict:
         result['static_only'] = static_only
         result['confirmed_style_groups'] = payload.get('confirmed_style_groups', {})
         selected_rows = [row for row in rows if row['style_id']]
+        if static_only:
+            events = _json(root / 'data' / reel / 'analysis' / f'{reel}_caption_style.json')['caption_style_events']
+            fps = 1 / _time(ET.parse(paths['fcpxml']).find('./resources/format').get('frameDuration'))
+            for row in selected_rows:
+                row['frame_height'] = counts['height']
+            _attach_source_size_targets(selected_rows, events, fps, counts['width'], counts['height'])
         flash = _load('vc_f09_flash', MODULE_DIR / 'advanced_transition_flash_application_v1.py')
         phase6 = _load('vc_f09_phase6', MODULE_DIR / 'video_cloner_phase6_textplus_application.py')
         native_rep = _load('vc_f09_oss002', MODULE_DIR / 'oss002_oss_animation_representative_batch.py')
@@ -548,11 +681,14 @@ def run(resolve: Any, context: dict) -> dict:
                 inserted[spec['ordinal']] = item
         result['carrier_clips_inserted'] = len(inserted)
         applied = []
-        for row in selected_rows:
+        group_scales = {} if static_only else None
+        # Process measured rows first so uncertain rows can reuse actual calibration.
+        apply_order = sorted(selected_rows, key=lambda r: not bool(r.get('source_size_target'))) if static_only else selected_rows
+        for row in apply_order:
             ordinal = row['ordinal']
             applied.append(_configure_caption(flash, inserted[ordinal], row,
                                              selections['groups'][row['style_id']],
-                                             native_rep.canary._set_static_style, static_only))
+                                             native_rep.canary._set_static_style, static_only, group_scales))
             old = dup_matches[ordinal]['item']
             if old.SetClipEnabled(False) is False or native_rep.canary._clip_enabled(old) is not False:
                 raise RuntimeError(f'derivative_basic_title_disable_failed:{ordinal}')
@@ -573,13 +709,16 @@ def run(resolve: Any, context: dict) -> dict:
                 raise RuntimeError(f'original_title_owner_wrong:{key!r}')
         if not manager.SaveProject():
             raise RuntimeError('save_project_failed')
+        if static_only:
+            result['size_fit_counts'] = dict(Counter(a['size_fit']['basis'] for a in applied))
+            result['size_fits'] = [{'ordinal': a['ordinal'], 'text': a['text'], 'style_id': a['style_id'], **a['size_fit']} for a in applied]
         result.update({'ok': True, 'applied': len(applied), 'skipped': counts['skipped'],
                        'derivative_timeline': _name(derivative), 'derivative_unique_id': _identity(derivative),
                        'applied_samples': applied[:8], 'style_group_counts': dict(Counter(r['style_id'] for r in selected_rows)), 'native_preset_graph': None if static_only else 'Bold Pop visible text branch; duration-aware readable Blend and Size (native curves clamped for longer captions)',
                        'native_setting_sha256': None if static_only else payload['native_sha256'],
                        'source_timeline': _name(source),
                        'renderer_verified': False,
-                       'style_renderer_units': 'OSS002 per-caption FCPXML size over frame width times 1.5; not renderer-calibrated',
+                       'style_renderer_units': ('Native TextPlus DoD fitted to source OCR bounds; missing evidence explicitly estimated' if static_only else 'OSS002 per-caption FCPXML size over frame width times 1.5; not renderer-calibrated'),
                        'static_style_application': 'OSS002 TextPlus full style setter with per-input readback'})
     except Exception as exc:
         result['failures'].append(f'{type(exc).__name__}: {exc}')

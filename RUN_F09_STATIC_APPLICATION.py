@@ -13,6 +13,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('reel')
     parser.add_argument('project')
+    parser.add_argument('--fcpxml', type=Path, help='FCPXML of the imported source timeline')
+    parser.add_argument('--review-inputs-dir', type=Path, help='Previously reviewed selection and matching Top 3 inputs')
     args = parser.parse_args()
     root = Path.cwd().resolve()
     if not (root / 'AGENTS.md').is_file():
@@ -27,6 +29,15 @@ def main():
              'static': base / 'analysis' / f'{reel}_f09_bridge_top3.json',
              'animation': base / 'analysis' / f'{reel}_f09_animation_top3.json',
              'fcpxml': base / 'davinci' / f'{reel}_mvp_timeline.fcpxml'}
+    if args.fcpxml:
+        paths['fcpxml'] = args.fcpxml.resolve()
+    if args.review_inputs_dir:
+        reviewed = args.review_inputs_dir.resolve()
+        paths.update(selection=reviewed / 'editor_selections.json',
+                     static=reviewed / f'{reel}_f09_bridge_top3.json',
+                     animation=reviewed / f'{reel}_f09_animation_top3.json')
+    if any(not p.resolve().is_relative_to(root) for p in paths.values()):
+        raise SystemExit('Input paths must be inside repository.')
     selection = module._json(paths['selection'])
     groups = selection['groups']
     if selection['reel_id'] != reel:
