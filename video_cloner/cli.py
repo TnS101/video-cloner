@@ -23,6 +23,11 @@ def _source_value(args: argparse.Namespace) -> str:
     return args.url or args.local_video
 
 
+def _ocr_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--ocr-device", choices=("auto", "cpu", "gpu"), help="Caption OCR device (default: runtime config or auto)")
+    parser.add_argument("--ocr-gpu-id", type=int, help="Paddle CUDA device index (default: runtime config or 0)")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="video-cloner", description="Canonical offline Video Cloner pipeline")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -32,6 +37,7 @@ def build_parser() -> argparse.ArgumentParser:
         sub.add_argument("--force", action="store_true")
     analyze = commands.choices["analyze"]
     analyze.add_argument("--force-analyzer", action="append", default=[])
+    _ocr_options(analyze)
     profile = commands.add_parser("profile")
     _source(profile)
     profile.add_argument("--samples-per-shot", type=int, default=5)
@@ -43,6 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
     for name in ("run-offline", "run"):
         full = commands.add_parser(name)
         _source(full)
+        _ocr_options(full)
         full.add_argument("--run-id")
         full.add_argument("--transition-authority")
         full.add_argument("--force", action="store_true")
@@ -80,7 +87,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise SystemExit("additional compiler arguments must be --name value pairs")
             options[key[2:].replace("-", "_")] = tail.pop(0)
         return pipeline.compile(args.generic, args.caption_style, args.output_fcpxml, args.report, options=options)
-    config = RuntimeConfig.load(args.project_root, args.config)
+    config = RuntimeConfig.load(args.project_root, args.config, overrides={
+        "ocr_device": getattr(args, "ocr_device", None),
+        "ocr_gpu_id": getattr(args, "ocr_gpu_id", None),
+    })
     if args.command == "publish":
         result = pipeline.publish(config, generic=args.generic, proxy=args.proxy, caption_style=args.caption_style, audio=args.audio, fcpxml=args.fcpxml, compiler_report=args.compiler_report, editing_dna=args.editing_dna, project=args.project, target_timeline=args.target_timeline)
     else:

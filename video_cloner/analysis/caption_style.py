@@ -35,7 +35,9 @@ import math
 import os
 import re
 import shutil
+import sys
 import time
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -844,107 +846,109 @@ def parse_paddle_result(result: Any) -> List[Tuple[List[List[float]], str, float
 
 
 def configure_paddle_device(ocr_device: str = "auto", gpu_id: int = 0) -> Dict[str, Any]:
-    """
-    Configure Paddle runtime before PaddleOCR is constructed.
+    """Select a Paddle device explicitly; only auto may fall back to CPU."""
+    import paddle
 
-    This script used to rely on PaddleOCR defaults, which can silently run on CPU.
-    v5.4 makes the device explicit and records the result in JSON/stdout.
-    """
-    requested = str(ocr_device or "auto").strip().lower()
-    if requested not in {"auto", "cpu", "gpu"}:
-        requested = "auto"
-
+    if ocr_device not in {"auto", "cpu", "gpu"} or gpu_id < 0:
+        raise ValueError("Invalid OCR device or GPU index")
+    try:
+        ocr_version = version("paddleocr")
+    except PackageNotFoundError:
+        ocr_version = None
     info: Dict[str, Any] = {
-        "requested": requested,
+        "requested": ocr_device,
+        "python_executable": sys.executable,
+        "paddleocr_version": ocr_version,
         "gpu_id": int(gpu_id),
-        "paddle_imported": False,
-        "paddle_version": None,
-        "compiled_with_cuda": False,
+        "paddle_imported": True,
+        "paddle_version": getattr(paddle, "__version__", None),
+        "compiled_with_cuda": bool(paddle.device.is_compiled_with_cuda()),
         "selected_device": "unknown",
         "set_device_ok": False,
         "warnings": [],
     }
 
-    try:
-        import paddle  # type: ignore
-        info["paddle_imported"] = True
-        info["paddle_version"] = getattr(paddle, "__version__", None)
+    def select(target: str) -> None:
+        paddle.device.set_device(target)
+        actual = str(paddle.device.get_device()).lower()
+        if actual != target:
+            raise RuntimeError(f"Paddle selected {actual}, expected {target}")
+        info["selected_device"] = actual
+        info["set_device_ok"] = True
+
+    if ocr_device != "cpu":
         try:
-            info["compiled_with_cuda"] = bool(paddle.device.is_compiled_with_cuda())
+            if not info["compiled_with_cuda"]:
+                raise RuntimeError("PaddlePaddle is not compiled with CUDA")
+            count = int(paddle.device.cuda.device_count())
+            if gpu_id >= count:
+                raise RuntimeError(f"GPU index {gpu_id} unavailable ({count} CUDA devices)")
+            select(f"gpu:{gpu_id}")
+            return info
         except Exception as exc:
-            info["warnings"].append(f"could_not_check_cuda_compile: {repr(exc)}")
-            info["compiled_with_cuda"] = False
-
-        if requested == "gpu" and not info["compiled_with_cuda"]:
-            raise RuntimeError(
-                "--ocr-device gpu was requested, but PaddlePaddle is not compiled with CUDA. "
-                "Install paddlepaddle-gpu in venv_ocr first."
-            )
-
-        if requested in {"auto", "gpu"} and info["compiled_with_cuda"]:
-            target = f"gpu:{int(gpu_id)}"
-            try:
-                paddle.device.set_device(target)
-                info["selected_device"] = str(paddle.device.get_device())
-                info["set_device_ok"] = True
-                return info
-            except Exception as exc:
-                if requested == "gpu":
-                    raise RuntimeError(f"Could not set Paddle device to {target}: {repr(exc)}")
-                info["warnings"].append(f"auto_gpu_failed_falling_back_to_cpu: {repr(exc)}")
-
-        try:
-            paddle.device.set_device("cpu")
-            info["selected_device"] = str(paddle.device.get_device())
-            info["set_device_ok"] = True
-        except Exception as exc:
-            info["warnings"].append(f"could_not_set_cpu_device: {repr(exc)}")
-            try:
-                info["selected_device"] = str(paddle.device.get_device())
-            except Exception:
-                info["selected_device"] = "unknown"
-        return info
-
-    except Exception as exc:
-        if requested == "gpu":
-            raise
-        info["warnings"].append(f"paddle_runtime_config_failed: {repr(exc)}")
-        return info
+            if ocr_device == "gpu":
+                raise RuntimeError(f"Explicit OCR GPU request failed: {exc}") from exc
+            info["warnings"].append(f"auto_gpu_unavailable: {exc}")
+    select("cpu")
+    return info
 
 
-def create_ocr(lang: str = "en", use_angle_cls: bool = False, ocr_device: str = "auto", gpu_id: int = 0) -> Tuple[Any, Dict[str, Any]]:
+def _ocr_predictor_devices(ocr: Any, selected: str, use_angle_cls: bool) -> Dict[str, str]:
+    """Check the actual Paddle inference configs, not the global Paddle place."""
+    roles = ["text_detector", "text_recognizer"]
+    if use_angle_cls:
+        roles.append("text_classifier")
+    devices: Dict[str, str] = {}
+    for role in roles:
+        config = getattr(getattr(ocr, role, None), "config", None)
+        if config is None or not callable(getattr(config, "use_gpu", None)):
+            raise RuntimeError(f"Cannot verify {role} inference device; expected PaddleOCR 2.x predictor config")
+        actual = f"gpu:{config.gpu_device_id()}" if config.use_gpu() else "cpu"
+        if actual != selected:
+            raise RuntimeError(f"{role} uses {actual}, expected {selected}")
+        devices[role] = actual
+    return devices
+
+
+def create_ocr(lang: str = "en", use_angle_cls: bool = False, ocr_device: str = "auto", gpu_id: int = 0, *, probe_frame: Optional[str] = None) -> Tuple[Any, Dict[str, Any]]:
     runtime = configure_paddle_device(ocr_device=ocr_device, gpu_id=gpu_id)
-    selected = str(runtime.get("selected_device") or "").lower()
-    wants_gpu = selected.startswith("gpu")
+    selected = runtime["selected_device"]
 
-    # PaddleOCR constructor arguments differ between versions. Try the explicit
-    # GPU form first, then newer `device=...`, then legacy-safe fallbacks.
-    attempts: List[Dict[str, Any]] = [
-        {"lang": lang, "use_angle_cls": bool(use_angle_cls), "use_gpu": wants_gpu, "gpu_id": int(gpu_id), "show_log": False},
-        {"lang": lang, "use_angle_cls": bool(use_angle_cls), "device": selected if selected else (f"gpu:{gpu_id}" if wants_gpu else "cpu"), "show_log": False},
-        {"lang": lang, "use_angle_cls": bool(use_angle_cls), "use_gpu": wants_gpu, "gpu_id": int(gpu_id)},
-        {"lang": lang, "use_angle_cls": bool(use_angle_cls), "show_log": False},
-        {"lang": lang, "use_angle_cls": bool(use_angle_cls)},
-    ]
+    def construct(info: Dict[str, Any]) -> Any:
+        device = info["selected_device"]
+        kwargs = {"lang": lang, "use_angle_cls": bool(use_angle_cls), "use_gpu": device.startswith("gpu:"), "gpu_id": int(gpu_id)}
+        # The production engine uses the PaddleOCR 2.x ocr(..., cls=False) API.
+        # Never retry with device-less constructor arguments.
+        engine = PaddleOCR(**kwargs, show_log=False)
+        info["paddleocr_constructor_kwargs"] = kwargs
+        info["paddleocr_constructor_used"] = True
+        info["paddleocr_constructor_errors"] = []
+        info["predictor_devices"] = _ocr_predictor_devices(engine, device, use_angle_cls)
+        if probe_frame is not None:
+            result = run_ocr(engine, probe_frame)
+            if not isinstance(result, (list, tuple)):
+                raise RuntimeError("Unexpected OCR inference result")
+            info["inference_probe_ok"] = True
+        return engine
 
-    constructor_errors: List[str] = []
-    for kwargs in attempts:
+    try:
+        engine = construct(runtime)
+    except Exception as exc:
+        if ocr_device != "auto" or not selected.startswith("gpu:"):
+            raise RuntimeError(f"OCR initialization/inference on {selected} failed: {exc}") from exc
+        reason = f"auto_gpu_engine_failed: {exc}"
+        warnings = runtime["warnings"] + [reason]
+        runtime = configure_paddle_device(ocr_device="cpu", gpu_id=gpu_id)
+        runtime["requested"] = "auto"
+        runtime["warnings"] = warnings + runtime["warnings"]
+        runtime["paddleocr_constructor_errors"] = [reason]
         try:
-            ocr = PaddleOCR(**kwargs)
-            runtime["paddleocr_constructor_kwargs"] = {k: v for k, v in kwargs.items() if k not in {"show_log"}}
-            runtime["paddleocr_constructor_used"] = True
-            runtime["paddleocr_constructor_errors"] = constructor_errors[-3:]
-            return ocr, runtime
-        except TypeError as exc:
-            constructor_errors.append(f"TypeError with {sorted(kwargs.keys())}: {exc}")
-            continue
-
-    # If every attempt failed due TypeError, surface the last real constructor error.
-    runtime["paddleocr_constructor_errors"] = constructor_errors
-    ocr = PaddleOCR(lang=lang)
-    runtime["paddleocr_constructor_kwargs"] = {"lang": lang}
-    runtime["paddleocr_constructor_used"] = True
-    return ocr, runtime
+            engine = construct(runtime)
+        except Exception as cpu_exc:
+            raise RuntimeError(f"OCR auto GPU failed ({exc}); CPU fallback failed: {cpu_exc}") from cpu_exc
+        runtime["paddleocr_constructor_errors"] = [reason]
+    runtime["fallback_reason"] = "; ".join(runtime["warnings"]) or None
+    return engine, runtime
 
 
 def run_ocr(ocr: Any, frame_path: str) -> Any:
@@ -3041,14 +3045,18 @@ def run(args: argparse.Namespace) -> None:
         preferred_timestamps=preferred,
     )
 
+    if not frames:
+        raise RuntimeError("No readable OCR frames sampled")
     cfg = build_filter_config(args, frames_analyzed=len(frames))
     ocr, ocr_runtime = create_ocr(
         lang=args.ocr_lang,
         use_angle_cls=args.use_angle_cls,
         ocr_device=args.ocr_device,
         gpu_id=args.ocr_gpu_id,
+        probe_frame=frames[0]["path"],
     )
     cfg["ocr_runtime"] = ocr_runtime
+    successful_ocr_frames = 0
     frame_results: List[Dict[str, Any]] = []
     errors: List[Dict[str, Any]] = []
 
@@ -3070,6 +3078,7 @@ def run(args: argparse.Namespace) -> None:
                 if safe_float(line[2], 0.0) >= args.min_confidence
             ]
             parsed_lines = refine_merged_ocr_regions(ocr, frame, parsed_lines, include_provenance=True)
+            successful_ocr_frames += 1
         except Exception as exc:
             err = {"timestamp": timestamp, "frame_path": frame_path, "error": str(exc)}
             errors.append(err)
@@ -3108,6 +3117,9 @@ def run(args: argparse.Namespace) -> None:
         }
         frame_results.append(frame_result)
 
+    if not successful_ocr_frames:
+        raise RuntimeError(f"OCR failed on every sampled frame ({ocr_runtime['selected_device']}): {errors[:1]}")
+    ocr_runtime["successful_ocr_frames"] = successful_ocr_frames
     source_fps = safe_float(video_info.get("fps"), OBSERVATION_FLOOR_FPS)
     observation_period_sec = 1.0 / min(OBSERVATION_FLOOR_FPS, source_fps)
     apply_short_caption_continuations(
@@ -3250,6 +3262,8 @@ def run(args: argparse.Namespace) -> None:
         "ocr_device_selected": ocr_runtime.get("selected_device"),
         "paddle_compiled_with_cuda": ocr_runtime.get("compiled_with_cuda"),
         "paddle_version": ocr_runtime.get("paddle_version"),
+        "ocr_predictor_devices": ocr_runtime.get("predictor_devices"),
+        "ocr_fallback_reason": ocr_runtime.get("fallback_reason"),
     }
     if args.output_mode == "both":
         stdout["full_debug_json"] = output.get("debug", {}).get("full_debug_json")

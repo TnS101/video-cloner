@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import time
@@ -160,11 +161,24 @@ class AnalysisOrchestrator:
         if spec.name == "rhythm":
             return [python, script, "--audio", str(a["wav"]), "--output", output, "--output-mode", "compact", "--approximate-downbeats"]
         if spec.name == "caption_style":
-            return [python, script, "--video", str(a["source_video"]), "--transcript", str(a["transcript"]), "--output", output, "--frames", str(self.context.frame_sampling_dir), "--mode", "viral_transcript_aware", "--every-seconds", "0.25", "--max-frames", "160", "--min-confidence", "0.35", "--transcript-match-threshold", "0.30", "--regular-caption-score-threshold", "0.46", "--visual-spoken-score-threshold", "0.56", "--visual-spoken-min-confidence", "0.55", "--visual-hook-score-threshold", "0.64", "--save-debug", "true", "--debug-mode", "subtitle_only", "--output-mode", "full", "--emit-caption-style-events", "true", "--clear-frames", "true", "--ocr-lang", "en", "--use-angle-cls", "false", "--ocr-device", "gpu", "--ocr-gpu-id", "0", "--opencv-threads", "4", "--enable-caption-animation-detection", "true", "--animation-samples-per-cue", "5", "--animation-sample-window-sec", "0.22", "--animation-min-samples", "3", "--animation-max-samples", "7"]
+            return [python, script, "--video", str(a["source_video"]), "--transcript", str(a["transcript"]), "--output", output, "--frames", str(self.context.frame_sampling_dir), "--mode", "viral_transcript_aware", "--every-seconds", "0.25", "--max-frames", "160", "--min-confidence", "0.35", "--transcript-match-threshold", "0.30", "--regular-caption-score-threshold", "0.46", "--visual-spoken-score-threshold", "0.56", "--visual-spoken-min-confidence", "0.55", "--visual-hook-score-threshold", "0.64", "--save-debug", "true", "--debug-mode", "subtitle_only", "--output-mode", "full", "--emit-caption-style-events", "true", "--clear-frames", "true", "--ocr-lang", "en", "--use-angle-cls", "false", "--ocr-device", self.context.config.ocr_device, "--ocr-gpu-id", str(self.context.config.ocr_gpu_id), "--opencv-threads", "4", "--enable-caption-animation-detection", "true", "--animation-samples-per-cue", "5", "--animation-sample-window-sec", "0.22", "--animation-min-samples", "3", "--animation-max-samples", "7"]
         if spec.name == "caption_lifecycle":
             return [python, "-m", "video_cloner.captions.lifecycle", "--transcript", str(a["transcript"]), "--caption-style", str(a["caption_style"]), "--source-video", str(a["source_video"]), "--video-id", self.context.video_id, "--timeline-fps", "24", "--output", output]
         if spec.name == "font_candidates":
-            return [python, script, "--video", str(a["source_video"]), "--caption-style", str(a["caption_style"]), "--output", output, "--debug-dir", str(self.context.analysis_dir / "debug_caption_font")]
+            command = [python, script, "--video", str(a["source_video"]), "--caption-style", str(a["caption_style"]), "--output", output, "--debug-dir", str(self.context.analysis_dir / "debug_caption_font")]
+            root = self.context.config.project_root
+            library = root / "data" / "reference_library"
+            font_dirs = [root / "data" / "reference_library"]
+            if os.name == "nt":
+                font_dirs = [Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts",
+                             Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "Windows" / "Fonts", *font_dirs]
+            for folder in font_dirs:
+                if folder.is_dir():
+                    command.extend(("--font-dir", str(folder)))
+            if library.is_dir():
+                command.extend(("--reference-library", str(library), "--visual-proof-all",
+                                "--visual-proof-dir", str(self.context.analysis_dir / "f09_visual_proofs")))
+            return command
         if spec.name == "caption_compositions":
             command = [python, script, "--style", str(a["caption_style"]), "--timeline-fps", "24", "--video-id", self.context.video_id, "--output", output]
             if _nonempty(a["caption_lifecycle"]):
@@ -393,17 +407,20 @@ class AnalysisOrchestrator:
         if spec.name not in forced and self._can_reuse(spec, prior, fingerprint):
             value, version = self._validate_output(spec)
             output = self.artifacts[spec.output]
-            return {"analyzer": spec.name, "analyzer_version": version, "status": "reused", "input_paths": inputs, "input_fingerprint": fingerprint, "script_path": spec.script, "script_sha256": _sha256(script), "interpreter_role": spec.interpreter, "interpreter_identity_sha256": interpreter_identity_sha256, "command_profile_sha256": command_profile_sha256, "output_path": str(output), "output_bytes": output.stat().st_size, "output_sha256": _sha256(output), "output_bundle_fingerprint": self._output_bundle_fingerprint(spec, value), "runtime_sec": round(time.monotonic() - analyzer_started, 6), "failure_class": None, "error": None}
+            return {"analyzer": spec.name, "analyzer_version": version, "status": "reused", "input_paths": inputs, "input_fingerprint": fingerprint, "script_path": spec.script, "script_sha256": _sha256(script), "interpreter_role": spec.interpreter, "interpreter_identity_sha256": interpreter_identity_sha256, "command_profile_sha256": command_profile_sha256, "output_path": str(output), "output_bytes": output.stat().st_size, "output_sha256": _sha256(output), "output_bundle_fingerprint": self._output_bundle_fingerprint(spec, value), "runtime_sec": round(time.monotonic() - analyzer_started, 6), "failure_class": None, "error": None, **({"ocr_runtime": value.get("ocr", {}).get("runtime")} if spec.name == "caption_style" and isinstance(value, dict) else {})}
 
         try:
             result = self.runner(self._command(spec))
             if result.returncode != 0:
-                raise RuntimeError(f"analyzer exited with code {result.returncode}")
+                detail = ""
+                if spec.name == "caption_style":
+                    detail = (result.stderr or result.stdout or "").strip()[-3000:]
+                raise RuntimeError(f"analyzer exited with code {result.returncode}" + (f": {detail}" if detail else ""))
             if spec.name == "cuts":
                 self._write_cuts(result.stdout)
             value, version = self._validate_output(spec)
             output = self.artifacts[spec.output]
-            return {"analyzer": spec.name, "analyzer_version": version, "status": "generated", "input_paths": inputs, "input_fingerprint": fingerprint, "script_path": spec.script, "script_sha256": _sha256(script), "interpreter_role": spec.interpreter, "interpreter_identity_sha256": interpreter_identity_sha256, "command_profile_sha256": command_profile_sha256, "output_path": str(output), "output_bytes": output.stat().st_size, "output_sha256": _sha256(output), "output_bundle_fingerprint": self._output_bundle_fingerprint(spec, value), "runtime_sec": round(time.monotonic() - analyzer_started, 6), "failure_class": None, "error": None}
+            return {"analyzer": spec.name, "analyzer_version": version, "status": "generated", "input_paths": inputs, "input_fingerprint": fingerprint, "script_path": spec.script, "script_sha256": _sha256(script), "interpreter_role": spec.interpreter, "interpreter_identity_sha256": interpreter_identity_sha256, "command_profile_sha256": command_profile_sha256, "output_path": str(output), "output_bytes": output.stat().st_size, "output_sha256": _sha256(output), "output_bundle_fingerprint": self._output_bundle_fingerprint(spec, value), "runtime_sec": round(time.monotonic() - analyzer_started, 6), "failure_class": None, "error": None, **({"ocr_runtime": value.get("ocr", {}).get("runtime")} if spec.name == "caption_style" and isinstance(value, dict) else {})}
         except Exception as error:
             failure_class = "EXECUTION" if isinstance(error, RuntimeError) and "exited with code" in str(error) else "OUTPUT_CONTRACT"
             return {"analyzer": spec.name, "status": "failed", "failure_class": failure_class, "error": str(error), "runtime_sec": round(time.monotonic() - analyzer_started, 6), "output_path": str(self.artifacts[spec.output])}
@@ -473,6 +490,8 @@ def _parser() -> argparse.ArgumentParser:
     source.add_argument("--local-video")
     parser.add_argument("--project-root", default=str(Path(__file__).resolve().parents[2]))
     parser.add_argument("--config")
+    parser.add_argument("--ocr-device", choices=("auto", "cpu", "gpu"))
+    parser.add_argument("--ocr-gpu-id", type=int)
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--force-analyzer", action="append", choices=sorted(ANALYZER_BY_NAME), default=[])
     parser.add_argument("--print-contract", action="store_true")
@@ -481,7 +500,9 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    config = RuntimeConfig.load(args.project_root, args.config)
+    config = RuntimeConfig.load(args.project_root, args.config, overrides={
+        "ocr_device": args.ocr_device, "ocr_gpu_id": args.ocr_gpu_id,
+    })
     input_spec = InputSpec.from_url(args.url) if args.url else InputSpec.from_local(args.local_video)
     context = build_run_context(input_spec, config)
     orchestrator = AnalysisOrchestrator(context)

@@ -54,6 +54,14 @@ class RuntimeConfig:
     ollama_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "llama3.1"
     cookies_path: Path | None = None
+    ocr_device: str = "auto"
+    ocr_gpu_id: int = 0
+
+    def __post_init__(self) -> None:
+        if self.ocr_device not in {"auto", "cpu", "gpu"}:
+            raise ValueError("ocr_device must be auto, cpu or gpu")
+        if not isinstance(self.ocr_gpu_id, int) or isinstance(self.ocr_gpu_id, bool) or self.ocr_gpu_id < 0:
+            raise ValueError("ocr_gpu_id must be a non-negative integer")
 
     @classmethod
     def load(
@@ -85,6 +93,8 @@ class RuntimeConfig:
             "ollama_url": "http://127.0.0.1:11434",
             "ollama_model": "llama3.1",
             "cookies_path": None,
+            "ocr_device": "auto",
+            "ocr_gpu_id": 0,
         }
         path = Path(config_path).expanduser().resolve() if config_path else root / LOCAL_CONFIG_NAME
         if path.is_file():
@@ -109,6 +119,11 @@ class RuntimeConfig:
             values[key] = _optional_path(values[key], root)
         for key in ("resolve_home", "resolve_script_api", "resolve_script_lib", "resolve_portable_exe", "cookies_path"):
             values[key] = _optional_path(values[key], root)
+        values["ocr_device"] = str(values["ocr_device"]).strip().lower()
+        raw_gpu_id = values["ocr_gpu_id"]
+        if isinstance(raw_gpu_id, bool) or not str(raw_gpu_id).strip().isdigit():
+            raise ValueError("ocr_gpu_id must be a non-negative integer")
+        values["ocr_gpu_id"] = int(raw_gpu_id)
         return cls(project_root=root, **values)  # type: ignore[arg-type]
 
     @property
@@ -154,6 +169,7 @@ class RuntimeConfig:
                 "rhythm": self.python_rhythm,
                 "resolve_configured": bool(self.python_resolve),
             },
+            "ocr": {"device": self.ocr_device, "gpu_id": self.ocr_gpu_id},
             "resolve": {
                 "configured": any((self.python_resolve, self.resolve_home, self.resolve_script_api, self.resolve_script_lib, self.resolve_portable_exe)),
                 "project_name": self.resolve_project_name,
