@@ -10,6 +10,7 @@ from typing import Mapping, Sequence
 
 from scripts.davinci import caption_animation_step_3C as animation_normalizer
 from video_cloner.resolve import fcpxml as canonical
+from video_cloner.analysis.caption_text_evidence import visual_text_supports_label
 
 
 REPORT_SCHEMA = "video_cloner.standalone_textplus.v1"
@@ -1842,9 +1843,226 @@ def _reconcile_visual_lifecycle(
             merged.append({"kept":winner["id"],"merged":loser["id"],"gap_frames":gap})
             if loser is left:
                 break
+    # A spoken repetition need not create another on-screen word. Assign its
+    # semantic reference to the already visible owner only when the entire
+    # fallback interval is covered and that owner has direct source proof.
+    # Distinct observed regions are never collapsed by this rule.
+    kept = [c for c in cues if str(c["id"]) not in removed]
+    visual = [c for c in kept if c.get("timing_authority") == "visual_primary"]
+    ownership = []
+    for cue in kept:
+        if cue.get("timing_authority") != "transcript_fallback" or len(refs(cue)) != 1:
+            continue
+        start, end = int(cue["start_frame"]), int(cue["end_frame"])
+        same = [c for c in visual if normalize(c["text"]) == normalize(cue["text"])
+                and int(c["start_frame"]) < end and int(c["end_frame"]) > start]
+        if len(same) != 1 or crosses_cut(start, end-1):
+            continue
+        owner = same[0]
+        samples = positive(owner)
+        if (not int(owner["start_frame"]) <= start < end <= int(owner["end_frame"])
+                or len({r[0] for r in samples}) < 2
+                or not any(start <= r[0] < end for r in samples)):
+            continue
+        owner["semantic_reference_ids"] = list(dict.fromkeys([
+            *(owner.get("semantic_reference_ids") or []), *(cue.get("source_cue_ids") or [])]))
+        removed.append(str(cue["id"]))
+        ownership.append({"removed":cue["id"], "owner":owner["id"],
+                          "reason":"covered_transcript_repetition"})
+
+    # A weak transcript-labeled OCR alias can point at another caption's
+    # region. Discard only when the same display text has a stronger owner
+    # nearby AND a different visual owner explains the conflicting region.
+    # A genuinely separate, positively read same-word region is retained.
+    for cue in visual:
+        samples = reads(cue, refined=True)
+        if (str(cue["id"]) in removed or not mutable(cue)
+                or event(cue).get("label_source") != "transcript_cue"
+                or not refs(cue) or len({r[0] for r in samples}) != 1):
+            continue
+        if any(_source_word_agreement(str(cue["text"]), r[1]) >= 0.45 for r in samples):
+            continue
+        start, end = int(cue["start_frame"]), int(cue["end_frame"])
+        anchors = []
+        for other in visual:
+            if (other is cue or str(other["id"]) in removed
+                    or normalize(other["text"]) != normalize(cue["text"])):
+                continue
+            os, oe = int(other["start_frame"]), int(other["end_frame"])
+            # Different semantic references require simultaneous coverage;
+            # same-reference aliases may also be short near-miss fragments.
+            if crosses_cut(start,end-1) or not (os <= start and end <= oe or
+                    refs(cue) <= refs(other) and 0 <= start-oe <= 2*cadence
+                    and not crosses_cut(oe-1,start)):
+                continue
+            support = reads(other)
+            scores = [(r[0], _source_word_agreement(str(other["text"]),r[1])) for r in support]
+            weak = max(_source_word_agreement(str(cue["text"]),r[1]) for r in samples)
+            if (len({f for f,score in scores if score > weak}) >= 2
+                    and max((score for _,score in scores),default=0) >= 0.60):
+                anchors.append(other)
+        if len(anchors) != 1:
+            continue
+        anchor = anchors[0]
+        conflict = False
+        for other in visual:
+            if (other is cue or other is anchor or str(other["id"]) in removed
+                    or normalize(other["text"]) == normalize(cue["text"])):
+                continue
+            direct = [r for r in reads(other) if _source_word_agreement(str(other["text"]),r[1]) >= 0.75]
+            if len({r[0] for r in direct}) < 2:
+                continue
+            for frame, text, box in samples:
+                near = [r for r in direct if abs(r[0]-frame) <= 2*cadence
+                        and not crosses_cut(min(r[0],frame),max(r[0],frame))
+                        and int(other["start_frame"]) <= frame < int(other["end_frame"])
+                        and same_region(box,r[2])]
+                continuing = (0 <= frame-int(other["end_frame"]) <= 2*cadence
+                              and not crosses_cut(int(other["end_frame"])-1,frame)
+                              and _source_word_agreement(str(other["text"]),text) >= 0.75
+                              and same_region(box,direct[-1][2]))
+                if near or continuing:
+                    conflict = True
+                    break
+            if conflict:
+                break
+        if not conflict:
+            continue
+        anchor["semantic_reference_ids"] = list(dict.fromkeys([
+            *(anchor.get("semantic_reference_ids") or []), *(cue.get("semantic_reference_ids") or [])]))
+        removed.append(str(cue["id"]))
+        ownership.append({"removed":cue["id"], "owner":anchor["id"],
+                          "reason":"contradicted_visual_alias"})
     return sorted((c for c in cues if str(c["id"]) not in removed),
                   key=lambda c:(int(c["start_frame"]),int(c["end_frame"]),str(c["id"]))), {
-                      "source_state_handoffs":changes,"contradicted_or_merged_ids":removed,"persistent_state_merges":merged}
+                      "source_state_handoffs":changes,"contradicted_or_merged_ids":removed,"persistent_state_merges":merged,
+                      "visual_ownership_reconciliation":ownership}
+
+
+def _enforce_visual_text_priority(
+    cues: list[dict[str, object]], style_data: Mapping[str, object], fps: float,
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    """Do not turn unsupported speech associations into proved visual objects.
+
+    Unresolved semantic references remain in the semantic ledger, not in the
+    renderer. Absence of an OCR read alone is not proof of caption absence.
+    """
+    events = {str(e.get("event_id")): e for e in style_data.get("caption_style_events") or []
+              if isinstance(e, Mapping)}
+    frames: dict[int, list[Mapping[str, object]]] = {}
+    for row in style_data.get("frame_results") or []:
+        if not isinstance(row, Mapping) or not isinstance(row.get("timestamp"), (int, float)):
+            continue
+        frame = round(float(row["timestamp"]) * fps)
+        frames.setdefault(frame, []).extend(d for d in row.get("detections") or []
+            if isinstance(d, Mapping) and d.get("source_provenance") == "direct")
+
+    def overlap(a, b):
+        if not all(isinstance(x, (list, tuple)) and len(x) == 4
+                   and all(isinstance(v, (int, float)) for v in x) for x in (a, b)):
+            return False
+        area = min((a[2]-a[0])*(a[3]-a[1]), (b[2]-b[0])*(b[3]-b[1]))
+        intersection = max(0, min(a[2],b[2])-max(a[0],b[0])) * max(0, min(a[3],b[3])-max(a[1],b[1]))
+        return area > 0 and intersection / area >= .5
+
+    def bounds(cue):
+        return int(cue["start_frame"]), int(cue["end_frame"])
+
+    def samples(cue):
+        event = events.get(str(cue.get("style_evidence_id") or ""), {})
+        return [o for o in event.get("observations") or [] if isinstance(o, Mapping)
+                and o.get("observation_provenance") in {"accepted_direct", "accepted_refined"}
+                and isinstance(o.get("timestamp"), (int, float)) and o.get("text")]
+
+    def compatible(cue, rows):
+        start, end = bounds(cue)
+        for o in rows:
+            f = round(float(o["timestamp"]) * fps)
+            if visual_text_supports_label(o["text"], cue["text"]):
+                return True
+            # A whole phrase read in the same region can corroborate a
+            # fragmented word track. Never borrow evidence from another box.
+            for t in range(max(start, f-2), min(end, f+3)):
+                if any(overlap(o.get("bbox"), d.get("bbox")) and
+                       visual_text_supports_label(d.get("text"), cue["text"])
+                       for d in frames.get(t, [])):
+                    return True
+        return False
+
+    kept, unresolved = [], []
+    def withhold(cue, reason):
+        unresolved.append({"id": str(cue["id"]), "text": cue["text"],
+                           "window": list(bounds(cue)), "reason": reason,
+                           "semantic_ids": list(cue.get("semantic_reference_ids") or cue.get("source_cue_ids") or [])})
+
+    for cue in cues:
+        event = events.get(str(cue.get("style_evidence_id") or ""), {})
+        rows = samples(cue)
+        if (cue.get("timing_authority") == "visual_primary" and rows
+                and event.get("label_source") == "transcript_cue"
+                and not cue.get("display_text_authority") and not cue.get("accepted_motion_authority")
+                and not compatible(cue, rows)):
+            withhold(cue, "ocr_does_not_support_transcript_label")
+        else:
+            if (cue.get("timing_authority") == "visual_primary" and rows
+                    and event.get("label_source") == "transcript_cue"
+                    and not cue.get("display_text_authority") and not cue.get("accepted_motion_authority")):
+                import re
+                target = canonical.norm_text(cue["text"]).casefold()
+                for o in rows:
+                    observed = canonical.norm_text(o["text"])
+                    normalized = observed.casefold().replace("’", "'")
+                    if not re.fullmatch(r"\w+'\w+", normalized) or normalized.split("'", 1)[0] != target:
+                        continue
+                    f = round(float(o["timestamp"]) * fps)
+                    if any(t != f and overlap(o.get("bbox"), d.get("bbox"))
+                           and normalized in re.findall(r"\w+(?:'\w+)*", str(d.get("text") or "").casefold().replace("’", "'"))
+                           for t in range(max(bounds(cue)[0], f-2), min(bounds(cue)[1], f+3))
+                           for d in frames.get(t, [])):
+                        cue["text"] = observed
+                        break
+            kept.append(cue)
+
+    # Only a simple, source-backed display state can displace an unproved
+    # transcript fallback. In a multi-region composition, lack of an OCR
+    # match may just mean a small or decorative co-visible word was missed.
+    visual = [c for c in kept if c.get("timing_authority") == "visual_primary"]
+    result = []
+    for cue in kept:
+        if cue.get("timing_authority") != "transcript_fallback" or cue.get("display_text_authority"):
+            result.append(cue)
+            continue
+        start, end = bounds(cue)
+        # A transcript fallback has no independent visual region. If an
+        # observed instance already owns the overlapping word, do not add a
+        # second object simply to satisfy speech timing.
+        if any(canonical.normalize_semantic_caption_text(v["text"]) == canonical.normalize_semantic_caption_text(cue["text"])
+               and bounds(v)[0] < end and bounds(v)[1] > start
+               and any(visual_text_supports_label(o["text"], v["text"]) for o in samples(v))
+               for v in visual):
+            withhold(cue, "overlapping_observed_word_owns_display")
+            continue
+        if any(visual_text_supports_label(d.get("text"), cue["text"])
+               for f, rows in frames.items() if start <= f < end for d in rows):
+            result.append(cue)
+            continue
+        competitors = [v for v in visual if bounds(v)[0] < end and bounds(v)[1] > start]
+        proven_frames = set()
+        for v in competitors:
+            for o in samples(v):
+                f = round(float(o["timestamp"]) * fps)
+                if start <= f < end and bounds(v)[0] <= f < bounds(v)[1] and visual_text_supports_label(o["text"], v["text"]):
+                    proven_frames.add(f)
+        simple = all(sum(bounds(v)[0] <= f < bounds(v)[1] for v in competitors) <= 1
+                     for f in proven_frames)
+        rejected = any(_source_cue_id((e.get("match") or {}).get("rejected_cue_id"))
+                       in set(cue.get("source_cue_ids") or [])
+                       for e in events.values())
+        if (len(proven_frames) >= 2 and simple) or (rejected and proven_frames):
+            withhold(cue, "unproved_speech_during_observed_visual_state")
+        else:
+            result.append(cue)
+    return result, unresolved
 
 
 def resolve_visual_style_authority(
@@ -2444,6 +2662,8 @@ def prepare_textplus_authority(
             visual_info.update(display_state_info)
             cues, lifecycle_reconciliation = _reconcile_visual_lifecycle(cues, style_data, generic, fps)
             visual_info["visual_lifecycle_reconciliation"] = lifecycle_reconciliation
+            cues, unrendered = _enforce_visual_text_priority(cues, style_data, fps)
+            visual_info["unresolved_visual_text"] = unrendered
             # If a generated lead and its promoted phrase merged, retain the
             # phrase's geometry authority under the surviving executable ID.
             promoted = set(expanded_states)
@@ -2451,7 +2671,7 @@ def prepare_textplus_authority(
                 if merge["merged"] in promoted:
                     promoted.remove(merge["merged"])
                     promoted.add(merge["kept"])
-            visual_info["source_observed_phrase_state_ids"] = sorted(promoted)
+            visual_info["source_observed_phrase_state_ids"] = sorted(promoted & {str(c["id"]) for c in cues})
             visual_info["render_token_count"] = sum(
                 cue.get("timing_authority") == "visual_primary" for cue in cues
             )
@@ -2475,12 +2695,14 @@ def prepare_textplus_authority(
             # index namespaces; they must be unique before style/placement lookup.
             for index, cue in enumerate(cues, 1):
                 cue["index"] = index
+            unrendered_ids = {str(i) for row in unrendered for i in row["semantic_ids"]} - referenced - set(absent_ids)
             semantic_execution_ids = [
-                semantic_id for semantic_id in generic_ids if semantic_id in referenced or semantic_id in absent_ids
+                semantic_id for semantic_id in generic_ids
+                if semantic_id in referenced or semantic_id in absent_ids or semantic_id in unrendered_ids
             ]
             if semantic_execution_ids != generic_ids:
                 raise StandaloneTextplusError("semantic ledger order/cardinality changed")
-            visual_info["semantic_coverage_exact"] = True
+            visual_info["semantic_coverage_exact"] = not unrendered_ids
             canonical.allocate_caption_lanes(cues, base_lane=1)
             lifecycle_info = {
                 **lifecycle_info,
@@ -2493,6 +2715,7 @@ def prepare_textplus_authority(
                     "visual_reference_distinct_count": visual_info["semantic_reference_distinct_count"],
                     "fallback_count": len(absent_ids),
                     "fallback_ids": absent_ids,
+                    "unrendered_ids": [i for i in generic_ids if i in unrendered_ids],
                 },
             }
             expected_ids = [str(cue["id"]) for cue in cues]

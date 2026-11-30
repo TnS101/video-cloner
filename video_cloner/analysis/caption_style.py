@@ -51,6 +51,11 @@ import cv2
 import numpy as np
 from paddleocr import PaddleOCR
 
+if __package__:
+    from .caption_text_evidence import visual_text_supports_label
+else:
+    from caption_text_evidence import visual_text_supports_label
+
 
 ANALYSIS_VERSION = "caption_style_v5_5_temporal_authority"
 SCHEMA = "video_cloner_caption_style"
@@ -2174,7 +2179,7 @@ def choose_best_cue_for_group(
         "score": 0.0,
         "text_similarity": 0.0,
         "time_score": 0.0,
-        "reason": "no_suitable_cue",
+        "reason": "insufficient_visual_text_agreement",
     }
 
     for cue in candidate_cues:
@@ -2204,7 +2209,12 @@ def choose_best_cue_for_group(
             }
 
     if best and safe_float(best_info.get("score"), 0.0) >= min_score:
-        return best, best_info
+        # Timing ranks candidates, but cannot establish text identity.
+        if visual_text_supports_label(group_text, best.get("text")):
+            return best, best_info
+        best_info["reason"] = "insufficient_visual_text_agreement"
+        best_info["rejected_cue_id"] = best.get("id")
+        best_info["rejected_cue_text"] = best.get("text")
     return None, best_info
 
 
@@ -2673,7 +2683,9 @@ def build_caption_style_events(
                 "observations": [],
             })
             bucket["observations"].append(observation)
-            if safe_float((match_info or {}).get("score"), 0.0) > safe_float((bucket.get("match_info") or {}).get("score"), 0.0):
+            if ((cue is not None and bucket.get("cue") is None) or
+                    (bool(cue) == bool(bucket.get("cue")) and
+                     safe_float((match_info or {}).get("score"), 0.0) > safe_float((bucket.get("match_info") or {}).get("score"), 0.0))):
                 bucket["cue"] = cue
                 bucket["match_info"] = match_info
             if bucket.get("profile_id") == "style_00_unknown" and profile_id != "style_00_unknown":
