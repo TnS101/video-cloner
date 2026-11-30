@@ -1,8 +1,8 @@
 # VIDEO CLONER — ЕДИНЕН TODO / CHECKLIST
 
-Актуализирано: 28.11.2026 — след F09 Static Application, Fusion Unlock FIX и Actual Font Size FIX.
+Актуализирано: 30.11.2026 — след Visual Priority V4, автоматичния F09 HTML review и втория cross-Reel static stress test.
 Целеви срок за MVP: 06.12.2026. Водещ продуктов договор: DESIGN_DECISIONS.md (owner ACCEPT).
-ТЕКУЩА ПОЗИЦИЯ: задача 1 — Universal F09 Static Application; caption fidelity и positioning остават отворени.
+ТЕКУЩА ПОЗИЦИЯ: задача 1 — Universal F09 Static Application; следваща предложена подзадача 1.1 Resolution / Coordinate Normalization. Вторият Reel разкри универсални дефекти; финален Static ACCEPT остава отворен.
 Историята A–D е запазена. Активният MVP checklist е в блока „ПЕТ ОСТАВАЩИ ЗАДАЧИ ДО MVP“.
 
 [X] прието / доказано   [~] частично / proof   [ ] предстои   [D] отложено
@@ -31,7 +31,7 @@ Resolve = proof/adapter. Никой AI агент не участва в product
 
 [X] Запазени предишни source alignment, phrase persistence, lifecycle, motion fixes.
 
-[~] Caption fidelity: предишните structural proofs не доказват правилни visual text/case, lifecycle, timing или липса на duplicate editable captions. Отворено в MVP задача 1.
+[~] Caption fidelity: първият Reel е практически приет от owner за текущите static поправки; вторият разкри cross-Reel дефекти. Structural proof не е visual ACCEPT. Отворено в MVP задача 1.
 
 [~] Не е потвърден универсален visual ACCEPT на всички captions в Resolve.
 
@@ -389,16 +389,33 @@ Resolve = proof/adapter. Никой AI агент не участва в product
         - Индивидуален source анализ: size, color/fill, position/alignment, text, timing/duration и composition/lifecycle.
         - Opacity: достатъчно близка, с приоритет върху четимостта; unknown не е измерена стойност.
     [X] ACTUAL FONT SIZE FIX: native DoD fitted to source OCR bounds; 68 измерени + 56 estimated. Owner ACCEPT на общата корекция; не връщай стария произволен размер като окончателна стойност.
-    [~] Оставаща size fidelity: непълно индивидуално OCR покритие и ненадеждни наблюдения. Адаптирай съществуващия анализ само при доказан проблем; запази native fitting. Без per-caption tuning.
+    [X] 29–30.11.2026 — ACTUAL COLOR, POSITION, LIFECYCLE, VISUAL OWNERSHIP / PRIORITY FIXES: owner прие практическото подобрение на първия Reel DZsqH7auhjt; запази приетите механизми. Не е универсален ACCEPT. Outline/stroke не се добавя без source evidence; не се измислят ефекти. Цветовете трябва да улавят основните акценти, не 1:1 RGB.
+    [X] Latest first-Reel baseline: VIDEO_CLONER_DZsqH7auhjt_VISUAL_PRIORITY_V4_F09_STATIC_e6f6417c; 109 applied, 88 matched + 21 owner-confirmed fallback (8 ambiguous, 13 no source event); 78 native size / 31 estimated; 78 native position / 31 unverified; 61 pixel color / 48 legacy. Owner manual review: успех с дребни fallback/transition отклонения; renderer_verified=false, visual_fidelity_verified=false в report. Evidence: VC_VISUAL_PRIORITY_RESULT.zip. Старите 124/123/117/114 counts са исторически, не фиксирани цели.
+    [X] Автоматичен F09 HTML review в matcher pipeline: index.html с визуални Top 3, export на editor selections; HTML provenance се приема от apply. Използван на втория Reel. Evidence: VC_F09_AUTO_HTML_REVIEW_FIX.zip. Пълната визуална селекция за uncertain/fallback captions остава отворена (1.7).
+    [X] Втори Reel static stress test — Df2FOWBhCrR (https://www.instagram.com/p/Df2FOWBhCrR/): генерирани analysis/F09 outputs, FCPXML, HTML избор и статичен derivative VIDEO_CLONER_Df2FOWBhCrR_MVP_V1_F09_STATIC_93fda675. 118/118 apply, 0 failures/skipped; 97 matched, 21 owner-confirmed fallback (1 ambiguous, 20 no source event). Structural success, но visual generalization = FIX. 48 native size / 70 estimated (60 same-style, 10 all-styles); 44 native position / 74 unverified (67 no exact in-interval observation, 4 shared event, 3 native bounds failure); 29 pixel color / 89 legacy. 95/118 в style_01. Original untouched според report; renderer/visual fidelity unverified. Run 20261130T110528298834Z_f0c83ee516f44254aff64a0793fda675.
 
-    ОСТАВА ДО STATIC ACCEPT — В РАМКИТЕ НА MVP СРОКА 06.12.2026:
+    ЗАДЪЛЖИТЕЛНИ ПОДЗАДАЧИ ДО STATIC ACCEPT — предложен ред, owner контролира изпълнението:
 
-    [ ] Duplicate editable captions / ownership: установи и отстрани общата причина за повторени editable entries. Различавай едновременни/persistent captions и baked source text от истински duplicate editable owners. Не премахвай source pixels.
-    [ ] Actual visual text / uppercase-lowercase: запази текста и регистъра, наблюдавани в source кадрите (вкл. punctuation, когато има evidence). Transcript не определя автоматично изписването на visual captions.
-    [ ] Visual caption evidence vs transcript timing: source OCR/visual lifecycle определя какво, кога и колко дълго е видимо. Transcript остава speech/audio evidence и помощ при несигурност, не задължителна 1:1 cue схема. Поправи по-ранния общ analysis/mapping механизъм, ако там е причината; без monkey patches за конкретни думи.
-    [ ] Actual positioning: общо преобразуване на индивидуалните source visual координати към Fusion; запази composition/alignment и едновременно видимите надписи. Без hardcoded позиции.
-    [~] Визуално потвърждение на стиловете: 101 matched + 23 тестови CMD confirmations. Използвай съществуващите visual comparisons за несигурните групи; потвърди family/face, fill, outline, shadow, opacity и размер. Активна сянка/blur още не е доказана с текущите избрани стилове.
-    [ ] Final Static Visual ACCEPT: представителни captions от всяка група → един пълен render. Всички реални captions имат подходящ F09 style и правилно visual text/timing/position; един активен editable owner за всеки caption, без загуба на source pixels/cuts/audio/transitions. Ако се коригира upstream списъкът, покритието се отчита спрямо коригирания списък, а не изкуствено фиксирани 124. Припокриване с baked source text само по себе си не е дефект. Не се изисква pixel-perfect резултат.
+    [ ] 1.1 RESOLUTION / COORDINATE NORMALIZATION <<< NEXT
+        Доказан дефект в _attach_source_size_targets() (vc_f09_apply_selected.py): source OCR 1440×2560 / 30 fps се валидира и използва като output 1080×1920 / 24 fps. Преобразувай source bbox от реалната координатна система към timeline/композиция, преди native size/position fit; отчети resize/fit/crop/offset ако действително се използват. Timestamp в секунди, frame indices само с правилния FPS. Не променяй source pixel crops за color/font. Провери и други реални consumers за същия дефект, без общ refactor. Не приемай, че всяко от 67 липсващи наблюдения е причинено от resolution. ACCEPT: същата относителна геометрия при различна резолюция/FPS, no regression при equal resolution; съществуващият native fitter получава правилни цели. Проверка върху наличните данни + нов static derivative, без ненужен OCR.
+    [ ] 1.2 VISUAL CAPTION PROOF / OWNERSHIP — upstream
+        Разграничи spoken captions, декоративен/graphic/UI/logo/sign/scene text и unknown. OCR exact text или transcript match самостоятелно не доказват ownership. Използвай spatial/temporal/tracklet evidence, speech alignment като помощ, не authority. Вторият Reel има 4 припокриващи се editable photographers в FCPXML преди F09 (ordinals 32–35); графичните cards са вероятен източник, конкретният upstream маршрут трябва да се проследи. F09 fallback approval за стил НЕ е visual ownership proof. Един editable owner за всяка действителна visual identity; пази реални едновременни/повторени елементи. Не изтривай baked pixels или истински captions само заради съвпадаща дума. ACCEPT: не клонира несвързани графични надписи като spoken captions; несигурното е явно; дубликатите се решават в общия анализ/compile, не се крият в Resolve.
+    [ ] 1.3 VISUAL TEXT / CUE TIMING / LIFECYCLE — cross-Reel regression
+        Source visual spelling/case/punctuation и видими интервали имат приоритет; transcript backup само когато визуалното доказателство е недостатъчно, със запазена uncertainty. PAYING→paying, BEING GREAT, Here's/that's, преждевременни/закъснели думи и задържане са stress примери, не hardcoded exceptions. Запази работещите V4 правила, разграничение на OCR gaps, fade/transition и истинска persistence; не гони frame-perfect анимации. ACCEPT: правилни визуални cues и общи интервали, няма systematic transcript-driven clutter, запазена четимост и legitimate persistence.
+    [ ] 1.4 CAPTION COUPLING / GROUPING — editor-neutral analysis
+        Използвай наличните group_caption_candidates(), tracklets, continuous visual identity и phrase/composition logic след проверка на актуалния код. Детерминистично групиране по co-visibility, близост, baseline/alignment, reading order, съвместна динамика и контекст. Не сливай всичко в един TextPlus. Запази различни елементи/стилове, групов anchor, относителни offsets/размери/разстояния, provenance и независими появявания. ACCEPT: базови multi-word / multi-line compositions запазват отношенията без per-word hardcoding (напр. BEING GREAT и at photo са само диагностични примери).
+    [ ] 1.5 CAPTION LAYERING / COMPOSITION / PERSISTENCE — analysis + application
+        Различи semantic composition layers от физически Resolve tracks. Запази hierarchy, relative alignment/scale, едновременна видимост, shared hold/independent onset/exit, z-order само при evidence; unknown когато не може да се установи. Пренеси груповите отношения към editable output без да разваляш skeleton. ACCEPT: умерено сложни stacked/multi-layer compositions запазват логиката и относителното разположение. Пълна 3D/occlusion/moving-card реконструкция и animation-specific poses не са критерий за static MVP; не добавяй нов generic engine.
+    [ ] 1.6 OCR CPU/GPU DEVICE SELECTION — pre-F09 (може по-рано, преди следващ свеж анализ)
+        Провери съществуващия PaddleOCR --ocr-device auto|cpu|gpu / --ocr-gpu-id, реалния pipeline CLI/config, правилния Python environment и constructor fallback. Не приемай, че GPU работи по наличието на флаг или nvidia-smi; CPU usage не доказва CPU-only OCR. Реалният engine/device и причината за fallback трябва да са ясни. Explicit CPU работи; explicit GPU използва GPU при съвместим runtime или дава ясна грешка, без silent CPU fallback; auto избира наличен backend с явен fallback. Измери на малък представителен run (същите settings; elapsed time, device, валидни results), без обещание за идентични CPU/GPU detections. Не преинсталирай dependency stack без доказана нужда. ACCEPT: потребителят избира CPU/GPU без ръчни кодови промени и device choice действително достига pre-F09 OCR.
+    [ ] 1.7 STYLE GROUPING + UNCERTAIN FONT HTML REVIEW
+        Провери защо 95/118 captions са style_01 (Impact в report samples) при визуално разнообразни типографии; не заключавай причината само от distribution. Разграничи анализаторско grouping, candidate quality, mapping и избор. Реалните family/face кандидатури за всяка несигурна група/отделен fallback се виждат в автоматичното HTML: source crop, визуален glyph preview на локалните реални fonts, label family/face/weight, confidence/provenance, Top 3 когато налични, override/skip/none според договора. Не изисквай blind CMD font избор; selection export и apply да консумират избора по същия съществуващ flow. При промяна на групите старите approvals не са автоматично валидни. ACCEPT: fresh Reel автоматично създава HTML; и matched, и uncertain cases имат видима селекция; записаният избор управлява правилната група/identity.
+    [ ] 1.8 STATIC FIDELITY REGRESSION — size / position / color / styles
+        След upstream corrections провери оставащите native measurement failures и legacy fallbacks, само по доказани дефекти. Запази OSS002/native DoD и source glyph pixel estimation. Правилен target bbox ≠ доказан glyph fit или pixel accuracy. Основни цветове и четимост, source-supported outline/shadow, font proportions/relative layout; no global size/fill flattening. Не гони exact gradients, RGB, animation transforms или всяка сложна поза. Визуално потвърди representative групи/uncertain selections; без нови broad QA системи.
+    [ ] 1.9 FINAL STATIC ACCEPT + CROSS-REEL GENERALIZATION
+        Tier 1 predictable horizontal/one-line/one-word и Tier 2 basic composed/multiline/stacked/grouped captions са MVP цел. Df2FOWBhCrR е Tier 3 диагностичен stress Reel, не pixel-perfect release gate. След 1.1 провери наличния Reel за конкретния defect; след универсалните upstream поправки тествай първия baseline и различен умерено сложен Tier 2 Reel, избран от owner, през същия production flow. Приемане: реални editable captions, разумна text/case/timing/ownership/composition fidelity, видима селекция, source pixels/cuts/audio/transitions untouched, representative visual proof + един пълен render за финалния static кандидат. Броят е според коригирания вход, не фиксирани 109/118/124. Owner final ACCEPT, не 1:1 copy. Baked/editable overlap сам по себе си не е дефект. Не преминавай към animations без owner избор.
+
+    OSS RULE за 1.2–1.5/1.7: reuse работещия код първо. При липсващ механизъм — фокусирано сравнение на максимум 2 доказани OSS кандидата за text detection/tracking/layout analysis, адаптирай работещия подход след проверка на license/API/fit. Без Auto Editor, broad survey или нов framework.
 
 [~] 2. F09 ANIMATION APPLICATION
     Цел: избраната реална анимация да работи видимо, без да разваля приетия static style.
@@ -410,16 +427,17 @@ Resolve = proof/adapter. Никой AI агент не участва в product
 
 [~] 3. EDITING DNA + SMART TEMPLATE SAVE/LOAD
     [X] Налични анализи, F09 JSON recipes и reel-specific editor_selections.json.
-    [ ] Запази всички налични анализирани слоеве + одобрените пълни style/animation recipes, asset identity, параметри и uncertainty в съществуващия Editing DNA.
+    [ ] Запази всички налични анализирани слоеве + одобрените пълни style/animation recipes, asset identity, параметри, visual identity/ownership, grouping/relative layout/lifecycle и uncertainty в съществуващия Editing DNA. Не изпускай новите upstream отношения при SAVE/LOAD.
     [ ] SAVE/LOAD възстановява същите данни и избори без загуба, без повторен анализ и без ChatGPT.
 
 [~] 4. МИНИМАЛЕН ПОТРЕБИТЕЛСКИ ИНТЕРФЕЙС
-    [X] Съществуващи HTML review и PowerShell избор през Bridge.
+    [X] Автоматично генериран HTML Top 3 review и export на selection JSON през съществуващия F09 flow; PowerShell/Bridge изпълнение.
+    [ ] Uncertain font visual review (задача 1.7) и CPU/GPU selection (1.6) да останат достъпни в минималния интерфейс; не ги реализирай втори път.
     [ ] Един прост интерфейс: Instagram Reel URL → Analyze → Review Top 3 → Select/Confirm (вкл. несигурни стилове) → SAVE/LOAD. Използвай съществуващите механизми; Resolve proof през същия Bridge.
 
 [ ] 5. END-TO-END GENERALIZATION + OWNER MVP ACCEPT
-    [ ] Текущият Reel минава целия процес; потвърди и свежия комбиниран Phase6 → F09 call, който засега не е проверен end-to-end. Запази Static R4.
-    [ ] Поне един различен Reel минава през същия код без Reel-specific поправки; анализ, Top 3/избор, static/animation Resolve proof и Smart Template SAVE/LOAD работят.
+    [~] Fresh second-Reel analysis → F09 outputs → HTML review → static apply е изпълнен структурно на Df2FOWBhCrR; visual result FIX. Пълният combined static+animation → Smart Template flow още не е приет. Запази Static R4.
+    [ ] Поне един различен умерено сложен Reel минава през същия код без Reel-specific поправки; анализ, Top 3/избор, static/animation Resolve proof и Smart Template SAVE/LOAD работят. Tier 3 остава stress/regression probe, не изискване за exact reconstruction.
     [ ] Owner приема визуалните резултати и повторното зареждане на шаблоните. Това е MVP ACCEPT, не твърдение за универсално разпознаване на всички ефекти.
 
 
