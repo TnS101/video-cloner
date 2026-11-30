@@ -1401,6 +1401,110 @@ def _source_word_agreement(text: str, observed: str) -> float:
     return SequenceMatcher(None, target, sample).ratio()
 
 
+def _visual_ownership_decisions(style_data: Mapping[str, object]) -> dict[str, dict[str, object]]:
+    """Resolve competing speech associations using independent visual evidence.
+
+    This is a conservative execution disposition, not a deletion of OCR or a
+    claim that every remaining visual object is a spoken caption.
+    """
+    from collections import Counter
+    from statistics import median
+
+    def norm(text):
+        return canonical.normalize_semantic_caption_text(text)
+
+    rows = []
+    for event in style_data.get("caption_style_events") or []:
+        if not isinstance(event, Mapping) or not event.get("event_id"):
+            continue
+        samples = {}
+        for o in event.get("observations") or []:
+            if not isinstance(o, Mapping) or o.get("observation_provenance") not in {"accepted_direct", "accepted_refined"}:
+                continue
+            b, frame = o.get("normalized_bbox"), o.get("frame_index")
+            if (not isinstance(frame, int) or not isinstance(b, (list, tuple)) or len(b) != 4
+                    or not all(isinstance(v, (int, float)) for v in b)
+                    or not (0 <= b[0] < b[2] <= 1 and 0 <= b[1] < b[3] <= 1) or not norm(o.get("text"))):
+                continue
+            samples[frame] = (norm(o["text"]), b)
+        if not samples:
+            continue
+        word, n = Counter(s[0] for s in samples.values()).most_common(1)[0]
+        if n * 2 <= len(samples):
+            continue
+        boxes = {f: b for f, (t, b) in samples.items() if t == word}
+        rows.append(dict(id=str(event["event_id"]), cue=_source_cue_id(event.get("cue_id")),
+                         expected=norm((event.get("semantic_reference") or {}).get("cue_text") or event.get("text")),
+                         word=word, boxes=boxes, start=float(event.get("start") or 0), end=float(event.get("end") or 0),
+                         w=median(b[2]-b[0] for b in boxes.values()), h=median(b[3]-b[1] for b in boxes.values())))
+
+    def similar_size(a, b):
+        return all(max(a[k], b[k]) <= 1.8 * min(a[k], b[k]) for k in ("w", "h"))
+
+    def separate(a, b, aligned=False):
+        count = 0
+        for f in a["boxes"].keys() & b["boxes"].keys():
+            x, y = a["boxes"][f], b["boxes"][f]
+            ix = max(0, min(x[2], y[2])-max(x[0], y[0]))
+            iy = max(0, min(x[3], y[3])-max(x[1], y[1]))
+            area = min((x[2]-x[0])*(x[3]-x[1]), (y[2]-y[0])*(y[3]-y[1]))
+            if ix * iy / area <= .05 and (not aligned or abs((x[1]+x[3]-y[1]-y[3])/2) <= max(a["h"], b["h"])):
+                count += 1
+        return count
+
+    decisions = {}
+    groups = {}
+    for row in rows:
+        if row["cue"] and row["expected"]:
+            groups.setdefault((row["cue"], row["expected"]), []).append(row)
+    for (_, expected), group in groups.items():
+        exact = [r for r in group if r["word"] == expected and len(r["boxes"]) >= 2]
+        for r in group:
+            # Repeated, parallel labels with a DIFFERENT stable visual spelling
+            # are not additional owners of a separately observed exact word.
+            if r["word"] != expected:
+                peers = [p for p in group if p is not r and p["word"] == r["word"] and similar_size(r, p)
+                         and separate(r, p, aligned=True) >= 2]
+                owners = [p for p in exact if separate(r, p) >= 2
+                          and any(min(q["boxes"]) < min(p["boxes"]) and max(q["boxes"]) > max(p["boxes"])
+                                  for q in [r, *peers])]
+                if peers and owners:
+                    decisions[r["id"]] = dict(status="likely_graphic_text", reason="parallel_nonmatching_labels_with_exact_owner",
+                                              owner_ids=sorted(p["id"] for p in owners),
+                                              evidence_ids=sorted({p["id"] for p in peers + owners}))
+            else:
+                # Identical text can also be scene text: a much smaller object
+                # that recurs well outside the speech association, on both sides,
+                # while a separate larger display of the word is visible.
+                owners = [p for p in exact if p is not r and p["h"] >= 2*r["h"] and p["w"] >= 2*r["w"]
+                          and separate(r, p) >= 2]
+                recurring = [p for p in rows if not p["cue"] and p["word"] == r["word"]
+                             and len(p["boxes"]) >= 2 and similar_size(r, p)
+                             and (p["end"] <= r["start"]-1 or p["start"] >= r["end"]+1)]
+                if (owners and len(recurring) >= 3 and any(p["end"] <= r["start"]-1 for p in recurring)
+                        and any(p["start"] >= r["end"]+1 for p in recurring)):
+                    decisions[r["id"]] = dict(status="likely_scene_text", reason="recurring_small_text_outside_speech_with_separate_display",
+                                              owner_ids=sorted(p["id"] for p in owners),
+                                              evidence_ids=sorted({p["id"] for p in recurring + owners}))
+        # Short OCR fragments of a rejected region must not extend another
+        # owner's lifetime. Only propagate within the same cue, spelling,
+        # nearby time and comparable geometry; preserve unrelated repeats.
+        for r in group:
+            if r["id"] in decisions or len(r["boxes"]) > 1:
+                continue
+            for p in group:
+                if (p["id"] not in decisions or r["word"] != p["word"] or not similar_size(r, p)
+                        or r["start"] > p["end"]+.25 or p["start"] > r["end"]+.25):
+                    continue
+                if any(abs((a[0]+a[2]-b[0]-b[2])/2) <= max(r["w"],p["w"])
+                       and abs((a[1]+a[3]-b[1]-b[3])/2) <= 2*max(r["h"],p["h"])
+                       for a in r["boxes"].values() for b in p["boxes"].values()):
+                    decisions[r["id"]] = dict(status=decisions[p["id"]]["status"], reason="nearby_fragment_of_noncaption_region", owner_ids=decisions[p["id"]]["owner_ids"],
+                                              evidence_ids=[p["id"]])
+                    break
+    return decisions
+
+
 def _reconcile_source_visual_instances(
     cues: list[dict[str, object]], style_data: Mapping[str, object], fps: float
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
@@ -2494,6 +2598,23 @@ def prepare_textplus_authority(
             if remove_weak_visual_ids:
                 visual_cues = [row for row in visual_cues if str(row["id"]) not in remove_weak_visual_ids]
             visual_info["source_compact_phrase_promoted_ids"] = compact_phrase_ids
+            ownership = _visual_ownership_decisions(style_data)
+            # Only remove a candidate when another source-backed token covers
+            # its semantic reference. Otherwise leave its disposition unknown.
+            ownership_removed = [row for row in visual_cues
+                                 if row.get("style_evidence_id") in ownership
+                                 and row.get("semantic_reference_ids")
+                                 and any(other.get("style_evidence_id") in ownership[row["style_evidence_id"]]["owner_ids"]
+                                         and other.get("style_evidence_id") not in ownership
+                                         and other.get("semantic_reference_ids") == row.get("semantic_reference_ids")
+                                         for other in visual_cues)]
+            removed_ids = {row["id"] for row in ownership_removed}
+            visual_cues = [row for row in visual_cues if row["id"] not in removed_ids]
+            visual_info["visual_ownership_dispositions"] = [
+                {"id": row["id"], "event_id": row["style_evidence_id"],
+                 "text": row["text"], "semantic_ids": row["semantic_reference_ids"],
+                 **ownership[row["style_evidence_id"]]} for row in ownership_removed
+            ]
             visual_cues, source_reconciliation = _reconcile_source_visual_instances(visual_cues, style_data, fps)
             # A direct OCR region may contain several consecutive spoken words,
             # even when the lifecycle planner assigned only its first word.
@@ -2663,6 +2784,33 @@ def prepare_textplus_authority(
             cues, lifecycle_reconciliation = _reconcile_visual_lifecycle(cues, style_data, generic, fps)
             visual_info["visual_lifecycle_reconciliation"] = lifecycle_reconciliation
             cues, unrendered = _enforce_visual_text_priority(cues, style_data, fps)
+            for row in list(cues):
+                if row.get("style_evidence_id") not in ownership:
+                    continue
+                if not any(other is not row and other.get("style_evidence_id") in ownership[row["style_evidence_id"]]["owner_ids"]
+                           and other.get("style_evidence_id") not in ownership
+                           and row.get("semantic_reference_ids")
+                           and other.get("semantic_reference_ids") == row.get("semantic_reference_ids") for other in cues):
+                    continue
+                cues.remove(row)
+                unrendered.append({"id": row["id"], "text": row["text"],
+                                   "window": [row["start_frame"], row["end_frame"]],
+                                   "semantic_ids": row["semantic_reference_ids"],
+                                   "reason": ownership[row["style_evidence_id"]]["reason"]})
+
+            # The competing larger display can itself be a logo/title. Speech
+            # correspondence alone does not establish spoken-caption ownership.
+            unresolved_owners = {event_id for decision in ownership.values()
+                                 if decision["status"] == "likely_scene_text"
+                                 for event_id in decision["owner_ids"]}
+            visual_info["visual_ownership_unresolved"] = [
+                {"id": row["id"], "event_id": row.get("style_evidence_id"),
+                 "text": row["text"], "status": "unknown",
+                 "reason": "speech_related_display_not_proven_spoken_caption" if row.get("style_evidence_id") in unresolved_owners
+                 else "no_independent_confirmed_replacement_owner"}
+                for row in cues if row.get("style_evidence_id") in unresolved_owners
+                or row.get("style_evidence_id") in ownership
+            ]
             visual_info["unresolved_visual_text"] = unrendered
             # If a generated lead and its promoted phrase merged, retain the
             # phrase's geometry authority under the surviving executable ID.
