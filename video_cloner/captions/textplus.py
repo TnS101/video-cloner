@@ -3163,9 +3163,28 @@ def prepare_textplus_authority(
     attach_independent_style_evidence_contract(cues, cue_styles)
     for contract in [style, *cue_styles.values()]:
         _ensure_textplus_size(contract, video_info.get("width"))
+    # Resolve layout only after ownership, text recovery and lifecycle reconciliation.
+    # The legacy visual_composition_id is an interval cluster, not a spatial group.
+    # Multiple observed layout states can reference the same editable cue.
+    from scripts.standalone.video_cloner_composition_relationships import infer_coupled_layouts
+    unresolved = {str(row["id"]) for row in (lifecycle_info.get("visual_compositions") or {}).get("visual_ownership_unresolved", [])}
+    layout_members = [
+        {"id": str(cue["id"]), "event_id": cue.get("style_evidence_id"),
+         "visual_event_identity": cue.get("visual_event_identity"),
+         "text": cue["text"], "style_ref": cue.get("style_ref"),
+         "window": [cue["start_frame"], cue["end_frame"]],
+         "semantic_ids": cue.get("semantic_reference_ids") or cue.get("source_cue_ids") or []}
+        for cue in cues if cue.get("timing_authority") == "visual_primary"
+        and cue.get("style_evidence_id") and str(cue["id"]) not in unresolved
+    ]
+    coupled_layouts = infer_coupled_layouts(
+        layout_members, effective_style_data.get("caption_style_events") or [],
+        [video_info.get("width"), video_info.get("height")], video_info.get("fps"), fps,
+    )
     return {
         "fps": fps,
         "cues": cues,
+        "coupled_layouts": coupled_layouts,
         "style": style,
         "cue_styles": cue_styles,
         "caption_source": source_info,
@@ -3229,6 +3248,7 @@ def compile_textplus(
         "caption_authority": prepared["caption_authority"],
         "caption_lifecycle": prepared["caption_lifecycle"],
         "visual_compositions": prepared["visual_compositions"],
+        "coupled_layouts": prepared["coupled_layouts"],
         "caption_metrics": prepared["caption_metrics"],
         "style_event_matches": prepared["style_event_matches"],
         "animation_authority_count": prepared["animation_authority_count"],

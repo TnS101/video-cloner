@@ -331,3 +331,210 @@ def build_composition_graph(
         )),
         "standalone_identities": sorted(set(by_id) - membership),
     }
+
+
+def infer_coupled_layouts(members: Sequence[Mapping[str, object]], events: Sequence[Mapping[str, object]],
+                          source_size: Sequence[float], source_fps: float, timeline_fps: float) -> list[dict]:
+    """Infer local composition states from repeated, simultaneous OCR geometry.
+
+    Input members are the existing visual owners, not arbitrary transcript cues.
+    Membership is a hypothesis; observed bboxes are evidence, not full-glyph
+    geometry if the read is incomplete. Never extend any member's lifecycle.
+    """
+    from math import isfinite
+    from re import fullmatch
+
+    try:
+        width, height = map(float, source_size)
+        source_fps, timeline_fps = float(source_fps), float(timeline_fps)
+    except (TypeError, ValueError):
+        return []
+    if not all(isfinite(x) and x > 0 for x in (width, height, source_fps, timeline_fps)):
+        return []
+    by_event = {str(e.get('event_id')): e for e in events}
+    by_id = {}
+    by_frame = defaultdict(dict)
+
+    def semantic_indices(member):
+        return {int(str(v).split('_')[-1]) for v in member.get('semantic_ids', [])
+                if fullmatch(r'sub_\d+', str(v))}
+
+    def compact(value):
+        return ''.join(str(value or '').split()).replace('’', "'").casefold()
+
+    for member in members:
+        identity = str(member['id'])
+        event = by_event.get(str(member.get('event_id')))
+        if not event or event.get('role') != 'spoken_caption':
+            continue
+        start, end = member['window']
+        samples = defaultdict(list)
+        for obs in event.get('observations') or []:
+            if obs.get('observation_provenance') not in {'accepted_direct','accepted_refined'}:
+                continue
+            try:
+                timestamp = float(obs['timestamp'])
+                b = _box(obs['bbox'])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not all(isfinite(x) for x in (*b, timestamp)) or not (0 <= b[0] < b[2] <= width and 0 <= b[1] < b[3] <= height):
+                continue
+            if not start <= timestamp * timeline_fps < end:
+                continue
+            frame = round(timestamp * source_fps)
+            if not obs.get('text'):
+                continue
+            samples[frame].append({'bbox': b, 'text': obs['text'], 'timestamp': timestamp,
+                'analyzer_frame_index': obs.get('frame_index'),
+                'observation_provenance': obs.get('observation_provenance'),
+                'raw_group': tuple(sorted((obs.get('composition') or {}).get('tracklet_ids') or [])),
+                'full_read': compact(obs['text']) == compact(member['text'])})
+        by_id[identity] = {**member, 'semantic_indices': semantic_indices(member)}
+        for frame, rows in samples.items():
+            # Conflicting same-frame regions are not a unique visual owner.
+            if len({r['bbox'] for r in rows}) == 1:
+                by_frame[frame][identity] = max(rows, key=lambda r: (r['full_read'], str(r['text'])))
+
+    def context(left, right, a, b):
+        ma, mb = by_id[left], by_id[right]
+        if ma['event_id'] == mb['event_id']:
+            return False, False
+        sa, sb = ma['semantic_indices'], mb['semantic_indices']
+        if sa & sb:
+            return False, False
+        same_group = bool(a['raw_group'] and len(a['raw_group']) > 1 and a['raw_group'] == b['raw_group'])
+        neighboring = bool(sa and sb and min(abs(x-y) for x in sa for y in sb) <= 2)
+        return same_group or neighboring, same_group
+
+    def overlap_fraction(x, y):
+        return (max(0, min(x[2],y[2])-max(x[0],y[0])) * max(0, min(x[3],y[3])-max(x[1],y[1]))
+                / min((x[2]-x[0])*(x[3]-x[1]),(y[2]-y[0])*(y[3]-y[1])))
+
+    def same_row(left, right, a, b):
+        compatible, same_group = context(left,right,a,b)
+        if not compatible:
+            return False
+        x, y = a['bbox'], b['bbox']
+        ah, bh = x[3]-x[1], y[3]-y[1]
+        h = max(ah,bh)
+        ox = min(x[2],y[2])-max(x[0],y[0])
+        oy = min(x[3],y[3])-max(x[1],y[1])
+        return (overlap_fraction(x,y) <= .12 and oy >= .55*min(ah,bh)
+                and abs(x[3]-y[3]) <= .35*h
+                and max(0,-ox) <= (3.5 if same_group else 1.25)*h)
+
+    def union_box(boxes):
+        return (min(b[0] for b in boxes),min(b[1] for b in boxes),max(b[2] for b in boxes),max(b[3] for b in boxes))
+
+    def incompatible(ids, rows):
+        return any(by_id[a]['semantic_indices'] & by_id[b]['semantic_indices']
+                   or by_id[a]['event_id'] == by_id[b]['event_id']
+                   or overlap_fraction(rows[a]['bbox'],rows[b]['bbox']) > .12
+                   for a,b in combinations(ids,2))
+
+    def stacked(left, right, rows):
+        # Align the UNION of a row, not each word separately. A short label
+        # above a long row need not be centered on either of its words.
+        if incompatible(left+right,rows) or not any(context(a,b,rows[a],rows[b])[0] for a in left for b in right):
+            return False
+        x,y = (union_box([rows[i]['bbox'] for i in line]) for line in (left,right))
+        aw,ah,bw,bh = x[2]-x[0],x[3]-x[1],y[2]-y[0],y[3]-y[1]
+        h = max(ah,bh)
+        ox = min(x[2],y[2])-max(x[0],y[0])
+        oy = min(x[3],y[3])-max(x[1],y[1])
+        cx = abs((x[0]+x[2]-y[0]-y[2])/2)
+        return (ox >= .4*min(aw,bw) and max(0,-oy) <= 1.6*h and oy <= .25*min(ah,bh)
+                and (cx <= .40*max(aw,bw) or abs(x[0]-y[0]) <= .75*h or abs(x[2]-y[2]) <= .75*h))
+
+    def components(ids, edges):
+        remaining = set(ids)
+        while remaining:
+            group = {min(remaining)}
+            while True:
+                expanded = group | {b for a,b in edges if a in group} | {a for a,b in edges if b in group}
+                if expanded == group:
+                    break
+                group = expanded
+            remaining -= group
+            yield tuple(sorted(group))
+
+    states = defaultdict(list)
+    for frame, rows in sorted(by_frame.items()):
+        row_edges = {(a,b): 'same_row' for a,b in combinations(sorted(rows),2)
+                     if same_row(a,b,rows[a],rows[b])}
+        lines = []
+        for line in components(rows,row_edges):
+            if incompatible(line,rows):
+                lines.extend((i,) for i in line)
+            else:
+                lines.append(line)
+        stack_edges = {(a,b) for a,b in combinations(range(len(lines)),2) if stacked(lines[a],lines[b],rows)}
+        for group in components(range(len(lines)),stack_edges):
+            group_lines = tuple(sorted(lines[j] for j in group))
+            ids = tuple(sorted(i for line in group_lines for i in line))
+            if len(ids) < 2 or incompatible(ids,rows):
+                continue
+            # A state requires simultaneous observations of ALL members.
+            # Keep different row partitions separately; no transitive merge across time.
+            states[(ids,group_lines)].append((frame,{i:rows[i] for i in ids},group_lines))
+
+    result = []
+    for (ids, row_partition), samples in sorted(states.items()):
+        episodes = []
+        for sample in samples:
+            if not episodes or sample[0]-episodes[-1][-1][0] > max(1, round(.35*source_fps)):
+                episodes.append([])
+            episodes[-1].append(sample)
+        for episode in episodes:
+            if len(episode) < 2 or not any(r['full_read'] for _, observations, _ in episode for r in observations.values()):
+                continue
+            # Keep genuine repeated layouts; do not promote a single OCR coincidence.
+            # Prefer the same-frame snapshot with most complete reads, then the medoid
+            # of relative boxes (not absolute pose), so no independent frame mixing.
+            def layout(sample):
+                boxes = [sample[1][i]['bbox'] for i in ids]
+                u = union_box(boxes)
+                return u, [(b[j]-u[j%2])/(u[j%2+2]-u[j%2]) for b in boxes for j in range(4)]
+            layouts = [layout(s)[1] for s in episode]
+            med = [median(v) for v in zip(*layouts)]
+            frame, snapshot, row_partition = min(episode, key=lambda s: (-sum(r['full_read'] for r in s[1].values()),
+                    sum(abs(a-b) for a,b in zip(layout(s)[1],med)),s[0]))
+            u, _ = layout((frame,snapshot,row_partition))
+            gw, gh = u[2]-u[0],u[3]-u[1]
+            anchor = [(u[0]+u[2])/2,(u[1]+u[3])/2]
+            lines = list(row_partition)
+            lines.sort(key=lambda line: (median((snapshot[i]['bbox'][1]+snapshot[i]['bbox'][3])/2 for i in line),line))
+            lines = [sorted(line,key=lambda i:(snapshot[i]['bbox'][0],i)) for line in lines]
+            relations = []
+            for a,b in combinations(ids,2):
+                relations.extend(infer_pair_relationships(a,b,[{'frame':f,'a_bbox':r[a]['bbox'],'b_bbox':r[b]['bbox']} for f,r,_ in episode]))
+            member_rows = []
+            for i in [i for line in lines for i in line]:
+                m, obs = by_id[i], snapshot[i]
+                b = obs['bbox']
+                member_rows.append({'id':i,'visual_event_identity':m.get('visual_event_identity'),
+                    'event_id':m['event_id'],'text':m['text'],'style_ref':m.get('style_ref'),
+                    'window':list(m['window']),'semantic_ids':list(m.get('semantic_ids',[])),
+                    'observed_text':obs['text'],'bbox_source_px':list(b),
+                    'bbox_normalized_frame':[round(b[j]/(width if j%2==0 else height),7) for j in range(4)],
+                    'center_offset_relative_to_group':[round(((b[0]+b[2])/2-anchor[0])/gw,7),round(((b[1]+b[3])/2-anchor[1])/gh,7)],
+                    'size_relative_to_group':[round((b[2]-b[0])/gw,7),round((b[3]-b[1])/gh,7)],
+                    'geometry_status':'whole_text_bbox_proxy' if obs['full_read'] else 'partial_or_different_read_not_full_glyph_geometry',
+                    'observation_provenance':obs['observation_provenance'],
+                    'analyzer_frame_index':obs['analyzer_frame_index']})
+            result.append({'pattern_id':f'coupling_{episode[0][0]}_'+ '__'.join(ids),
+                'kind':'stacked' if len(lines)>1 else 'single_row',
+                'authority':'inferred_membership_from_repeated_same_frame_geometry',
+                'coordinate_space':'source_frame_top_left',
+                'source_frame_size_px':[width,height],'source_fps':source_fps,'timeline_fps':timeline_fps,
+                'member_window_semantics':'timeline_frames_start_inclusive_end_exclusive',
+                'source_frame_support':[s[0] for s in episode],
+                'snapshot_source_frame':frame,'snapshot_seconds':frame/source_fps,
+                'group_bbox_source_px':list(u),
+                'group_anchor_normalized_frame':[round(anchor[0]/width,7),round(anchor[1]/height,7)],
+                'group_size_normalized_frame':[round(gw/width,7),round(gh/height,7)],
+                'reading_order_rows':lines,'members':member_rows,'spatial_relationships':relations,
+                'geometry_status':('all_member_text_reads_complete_bbox_proxy' if all(r['full_read'] for r in snapshot.values()) else 'partial_member_geometry_unverified'),
+                'ownership_authority':'existing_visual_owner_association_not_new_classification',
+                'shared_motion':'unknown','z_order':'unknown'})
+    return sorted(result,key=lambda r:(r['source_frame_support'][0],r['pattern_id']))

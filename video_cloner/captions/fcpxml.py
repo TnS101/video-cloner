@@ -574,6 +574,16 @@ def compile_fcpxml(
         cues = prepared["cues"]
         style = prepared["style"]
         cue_styles = prepared["cue_styles"]
+        source_height = (style_data.get("video_info") or {}).get("height")
+        if isinstance(source_height, (int, float)) and source_height > 0 and source_height != height:
+            # OCR glyph heights are source-frame pixels; FCPXML uses output-frame pixels.
+            for cue in cues:
+                if cue.get("timing_authority") == "visual_primary" and cue.get("style_evidence_id"):
+                    cue_style = cue_styles[int(cue["index"])]
+                    cue_style["font_size_px"] = max(1, round(cue_style["font_size_px"] * height / source_height))
+                    # OCR stroke/blur offsets are source pixels too. Convert only
+                    # when serializing, after layout, to preserve caption positions.
+                    cue_style["_source_visual_effect_scale"] = height / source_height
         font_decisions = _promote_verified_fonts(
             generic, caption_style_file, editing_dna_path, cues, style, cue_styles
         ) if editing_dna_path is not None else []
@@ -584,6 +594,7 @@ def compile_fcpxml(
             "lifecycle": prepared["caption_lifecycle"],
             "metrics": prepared["caption_metrics"],
             "style_event_matches": prepared["style_event_matches"],
+            "coupled_layouts": prepared["coupled_layouts"],
             "font_decisions": font_decisions,
             "execution": [
                 {

@@ -16,7 +16,8 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.standalone.video_cloner_composition_relationships import build_composition_graph
+from scripts.standalone import video_cloner_composition_relationships as composition_relationships
+from scripts.standalone.video_cloner_composition_relationships import build_composition_graph, infer_coupled_layouts
 
 
 def _load(path: Path) -> dict[str, Any]:
@@ -762,6 +763,27 @@ def build(
         if member["accepted_animation"]["status"] == "linked"
     }
     cross_group_simultaneity = _cross_group_simultaneity(events, valid_identities, source_fps, timeline_fps)
+    # Existing source analysis is upstream of editable cue reconciliation.
+    # Preserve these as source candidates in Editing DNA; the compiler runs
+    # the same measurement on surviving visual owners and their final text.
+    from video_cloner.captions.textplus import _visual_ownership_decisions
+    ownership = _visual_ownership_decisions(style)
+    excluded = set(ownership) | {event_id for row in ownership.values()
+                                if row["status"] == "likely_scene_text" for event_id in row["owner_ids"]}
+    layout_members = []
+    for identity in sorted(valid_identities):
+        event, token = events[identity], lifecycle_tokens[identity]
+        if event.get("event_id") in excluded:
+            continue
+        reference = event.get("semantic_reference") or {}
+        semantic_ids = token.get("semantic_ids") or ([reference["cue_id"]] if reference.get("cue_id") else [])
+        layout_members.append({"id": str(token.get("token_id") or identity),
+            "event_id": event.get("event_id"), "visual_event_identity": identity,
+            "text": token.get("text") or event.get("text"),
+            "style_ref": token.get("style_ref") or event.get("style_profile_id"),
+            "window": token["window"], "semantic_ids": semantic_ids})
+    coupled_layouts = infer_coupled_layouts(layout_members, list(events.values()),
+        [source_width, source_height], source_fps, timeline_fps)
     return {
         "schema": "video_cloner.caption_compositions",
         "schema_version": 1,
@@ -790,6 +812,7 @@ def build(
         },
         "unresolved_identity_assignments": unresolved_assignments,
         "cross_group_simultaneity": cross_group_simultaneity,
+        "coupled_layout_candidates": coupled_layouts,
         "compositions": compositions,
     }
 
@@ -808,10 +831,11 @@ def main() -> int:
     args = parser.parse_args()
     if (args.reference_style is None) != (args.reference_recipes is None):
         parser.error("reference style and recipes must be supplied together")
+    relationship_path = Path(composition_relationships.__file__)
     if args.output.is_file():
         existing = _load(args.output)
         provenance = existing.get("provenance") if isinstance(existing.get("provenance"), Mapping) else {}
-        expected = {"implementation": Path(__file__), "style": args.style, **({"lifecycle": args.lifecycle} if args.lifecycle else {}), **({"recipes": args.recipes} if args.recipes else {}), **({"review_evidence": args.review_evidence} if args.review_evidence else {}), **({"reference_style": args.reference_style, "reference_recipes": args.reference_recipes} if args.reference_style else {})}
+        expected = {"implementation": Path(__file__), "relationships": relationship_path, "style": args.style, **({"lifecycle": args.lifecycle} if args.lifecycle else {}), **({"recipes": args.recipes} if args.recipes else {}), **({"review_evidence": args.review_evidence} if args.review_evidence else {}), **({"reference_style": args.reference_style, "reference_recipes": args.reference_recipes} if args.reference_style else {})}
         timeline = existing.get("coordinate_spaces", {}).get("timeline", {})
         if (existing.get("schema") == "video_cloner.caption_compositions"
                 and float(timeline.get("fps") or 0.0) == args.timeline_fps
@@ -834,6 +858,7 @@ def main() -> int:
     )
     result["provenance"] = {
         "implementation": {"path": str(Path(__file__)), "sha256": _sha256(Path(__file__))},
+        "relationships": {"path": str(relationship_path), "sha256": _sha256(relationship_path)},
         "style": {"path": str(args.style), "sha256": _sha256(args.style)},
         **({"lifecycle": {"path": str(args.lifecycle), "sha256": _sha256(args.lifecycle)}} if args.lifecycle else {}),
         **({"recipes": {"path": str(args.recipes), "sha256": _sha256(args.recipes)}} if args.recipes else {}),
