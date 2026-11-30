@@ -465,6 +465,24 @@ def _restore_observed_display_states(
                 samples[row.get("frame_index", row["timestamp"])] = observed
         votes = Counter(samples.values())
         if not votes:
+            # OCR may repeatedly see only part of an animated word. Infer
+            # its capitalization from consistent direct letter case, but keep
+            # the transcript spelling/punctuation explicitly unverified.
+            if len(target) == 1 and not cue.get("accepted_motion_authority"):
+                reads = {round(float(row["timestamp"])*fps): canonical.norm_text(row.get("text"))
+                         for row in event.get("observations") or [] if isinstance(row, Mapping)
+                         and row.get("observation_provenance") == "accepted_direct"
+                         and isinstance(row.get("timestamp"), (int,float))
+                         and int(cue["start_frame"]) <= round(float(row["timestamp"])*fps) < int(cue["end_frame"])}
+                support = [text for text in reads.values() if visual_text_supports_label(text,cue["text"])]
+                upper_count = sum(text.isupper() for text in support)
+                if (len(support) >= 3 and len(support)*2 >= len(reads)
+                        and upper_count*3 >= 2*len(support) and cue["text"] != str(cue["text"]).upper()):
+                    before = cue["text"]
+                    cue["text"] = str(before).upper()
+                    changed.append({"id":cue["id"],"before":before,"after":cue["text"],
+                                    "source_read_count":upper_count,"basis":"partial_direct_ocr_uppercase",
+                                    "spelling_and_punctuation":"unverified_transcript_fallback"})
             continue
         observed, count = votes.most_common(1)[0]
         if count >= 2 and count * 2 > len(samples) and observed != cue["text"]:
@@ -2169,6 +2187,170 @@ def _enforce_visual_text_priority(
     return result, unresolved
 
 
+def _recover_direct_phrase_text(cues, style_data, generic, fps, ownership):
+    """Restore a repeatedly read *single OCR region*, not a composition.
+
+    Transcript supplies only word boundaries/semantic references. It cannot
+    supply missing characters, case, punctuation, or a new visibility window.
+    Keep independent visual owners and existing full-phrase/lead states.
+    """
+    from collections import Counter
+    import re
+
+    def compact(text):
+        return re.sub(r"\s+", "", str(text or "")).replace("’", "'")
+
+    def key(text):
+        return canonical.normalize_semantic_caption_text(text)
+
+    def refs(cue):
+        return set(cue.get("semantic_reference_ids") or cue.get("source_cue_ids") or [])
+
+    rows = generic.get("subtitle_clips") or []
+    events = {e["event_id"]: e for e in style_data.get("caption_style_events") or []
+              if isinstance(e, Mapping) and e.get("event_id")}
+    output, changes = list(cues), []
+    for eid, event in events.items():
+        reason = (event.get("match") or {}).get("reason")
+        if (eid in ownership or event.get("role") != "spoken_caption"
+                or reason not in {"accepted", "insufficient_visual_text_agreement"}
+                or len(event.get("tracklet_ids") or []) != 1):
+            continue
+        start, end = round(float(event["start"])*fps), round(float(event["end"])*fps)
+        samples = {round(float(o["timestamp"])*fps): canonical.norm_text(o["text"])
+                   for o in event.get("observations") or [] if isinstance(o, Mapping)
+                   and o.get("observation_provenance") == "accepted_direct"
+                   and o.get("text") and isinstance(o.get("timestamp"), (int, float))}
+        if not samples:
+            continue
+        votes = Counter(compact(t) for t in samples.values())
+        spelling, count = votes.most_common(1)[0]
+        if count < 3 or count*2 <= len(samples):
+            continue
+        positive = sorted(f for f,t in samples.items() if compact(t) == spelling)
+        if positive[-1]-positive[0] < max(2, round(.15*fps)):
+            continue
+        matches = []
+        for i, row in enumerate(rows):
+            if abs(int(row["timeline_start_frame"])-start) > round(.8*fps):
+                continue
+            for n in range(2,5):
+                part = rows[i:i+n]
+                if (len(part) == n and all(len(str(r["text"]).split()) == 1 for r in part)
+                        and all(key(r["text"]) for r in part)
+                        and "".join(key(r["text"]) for r in part) == key(spelling)
+                        and int(part[-1]["timeline_start_frame"]) < end):
+                    matches.append(part)
+        if len(matches) != 1:
+            continue
+        part = matches[0]
+        ids = [str(r["subtitle_id"]) for r in part]
+        idset = set(ids)
+        owners = [c for c in output if refs(c) & idset
+                  and int(c["start_frame"]) < end and int(c["end_frame"]) > start]
+        direct = [c for c in owners if c.get("style_evidence_id") == eid]
+        # An already complete state (including an accepted lead) is not a defect.
+        if any(key(c["text"]) == key(spelling) for c in direct):
+            continue
+        if len(direct) > 1 or (not direct and reason == "accepted"):
+            continue
+        if any(c.get("accepted_motion_authority") or c.get("display_text_authority")
+               or not refs(c) <= idset for c in owners):
+            continue
+        # A refined/contradicted sub-box of this same line is not a second
+        # visual state. Preserve any independently read word or separate box.
+        def is_subbox_alias(c):
+            other = events.get(c.get("style_evidence_id"), {})
+            if not other or int(c["start_frame"]) < start-max(2, round(.1*fps)):
+                return False
+            reads = [o for o in other.get("observations") or []
+                     if o.get("observation_provenance") == "accepted_direct"]
+            if any(key(o.get("text")) == key(c["text"]) for o in reads):
+                return False
+            # Compare actual co-visible samples, not global anchors.
+            samples_a = [o for o in event.get("observations") or []
+                         if o.get("observation_provenance") == "accepted_direct"
+                         and compact(o.get("text")) == spelling]
+            samples_b = [o for o in other.get("observations") or []
+                         if o.get("observation_provenance") in {"accepted_direct", "accepted_refined"}]
+            for a in samples_a:
+                for b in samples_b:
+                    if abs(float(a["timestamp"])-float(b["timestamp"])) > .11:
+                        continue
+                    x,y = a.get("bbox"), b.get("bbox")
+                    if not x or not y or len(x) != 4 or len(y) != 4:
+                        continue
+                    area = (y[2]-y[0])*(y[3]-y[1])
+                    overlap = max(0,min(x[2],y[2])-max(x[0],y[0]))*max(0,min(x[3],y[3])-max(x[1],y[1]))
+                    if area > 0 and overlap/area >= .75:
+                        return True
+            return False
+        if any(c not in direct and c.get("timing_authority") != "transcript_fallback"
+               and not (direct and is_subbox_alias(c)) for c in owners):
+            continue
+        if not owners or set().union(*(refs(c) for c in owners)) != idset:
+            continue
+        # Split the exact OCR character stream at known word boundaries. Do
+        # not import transcript punctuation or split a hyphenated word.
+        if any(not re.fullmatch(r"[\w’']+[^\w\s’']*", str(r["text"])) for r in part):
+            continue
+        chunks, offset = [], 0
+        for row in part[:-1]:
+            size = len(key(row["text"]))
+            chunk = spelling[offset:offset+size]
+            if key(chunk) != key(row["text"]):
+                break
+            chunks.append(chunk)
+            offset += size
+        if len(chunks) != len(part)-1 or key(spelling[offset:]) != key(part[-1]["text"]):
+            continue
+        text = " ".join([*chunks, spelling[offset:]])
+        # Preserve a directly tracked lifecycle already recovered by V4. New
+        # states use only their own observed interval, never speech duration.
+        if direct:
+            cue = direct[0]
+            start, end = int(cue["start_frame"]), int(cue["end_frame"])
+        else:
+            # Rejected speech association is not rejected OCR. Require a
+            # unique full phrase, all fallback owners, and valid placement.
+            if not isinstance((event.get("placement") or {}).get("anchor"), Mapping):
+                continue
+            first = rows.index(part[0])
+            adjacent = {str(r["subtitle_id"]) for r in rows[max(0,first-1):first] + rows[first+len(part):first+len(part)+1]}
+            neighboring_regions = {str(c.get("visual_event_identity")) for c in output
+                                   if c.get("timing_authority") == "visual_primary"
+                                   and refs(c) & adjacent and int(c["start_frame"]) < end
+                                   and int(c["end_frame"]) > start and c.get("style_evidence_id") not in ownership}
+            corroborated = {round(float(o["timestamp"])*fps) for o in event.get("observations") or []
+                            if o.get("observation_provenance") == "accepted_direct"
+                            and compact(o.get("text")) == spelling
+                            and neighboring_regions & set((o.get("composition") or {}).get("tracklet_ids") or [])}
+            if len(corroborated) < 2:
+                continue
+            cue = {"id": "visual_token_"+str(event["visual_event_identity"]),
+                   "visual_event_identity": event["visual_event_identity"],
+                   "style_evidence_id": eid, "style_ref": event.get("style_profile_id"),
+                   "timing_authority": "visual_primary"}
+        if end <= start:
+            continue
+        removed = [c for c in owners if c is not cue]
+        before = [{"text": c["text"], "window": [c["start_frame"],c["end_frame"]]} for c in owners]
+        cue.update(text=text, start_frame=start, end_frame=end, start=start/fps, end=end/fps,
+                   duration_frames=end-start, duration=(end-start)/fps,
+                   source_cue_ids=[], semantic_reference_ids=ids,
+                   raw={"timeline_start_frame": start, "timeline_end_frame": end},
+                   direct_phrase_text_authority={"event_id": eid, "direct_read_count": count,
+                       "observed_spelling": spelling, "match_reason": reason,
+                       "word_boundaries": "unique_transcript_segmentation"},
+                   animation_application_skip_reason="source_phrase_state_changed")
+        output = [c for c in output if c not in removed]
+        if not direct:
+            output.append(cue)
+        changes.append({"id":cue["id"],"event_id":eid,"before":before,"after":text,
+                        "window":[start,end],"direct_read_count":count,"match_reason":reason})
+    return sorted(output,key=lambda c:(int(c["start_frame"]),int(c["end_frame"]),str(c["id"]))), changes
+
+
 def resolve_visual_style_authority(
     cues: Sequence[dict[str, object]], style_data: Mapping[str, object], fps: float
 ) -> tuple[dict[int, dict[str, object]], int]:
@@ -2203,7 +2385,9 @@ def resolve_visual_style_authority(
         )
         if (
             not event
-            or match.get("reason") != "accepted"
+            or (match.get("reason") != "accepted"
+                and not (match.get("reason") == "insufficient_visual_text_agreement"
+                         and (cue.get("direct_phrase_text_authority") or {}).get("event_id") == evidence_id))
             or (_source_cue_id(event.get("cue_id")) not in source_ids and not identity_matches)
             or not isinstance(anchor, Mapping)
             or not isinstance(anchor.get("x"), (int, float))
@@ -2784,6 +2968,8 @@ def prepare_textplus_authority(
             cues, lifecycle_reconciliation = _reconcile_visual_lifecycle(cues, style_data, generic, fps)
             visual_info["visual_lifecycle_reconciliation"] = lifecycle_reconciliation
             cues, unrendered = _enforce_visual_text_priority(cues, style_data, fps)
+            cues, phrase_text_recovery = _recover_direct_phrase_text(cues, style_data, generic, fps, ownership)
+            visual_info["direct_phrase_text_recovery"] = phrase_text_recovery
             for row in list(cues):
                 if row.get("style_evidence_id") not in ownership:
                     continue

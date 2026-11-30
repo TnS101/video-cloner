@@ -1,6 +1,5 @@
-"""Choose proposed fallback groups, then queue the existing Resolve Bridge task."""
+"""Consume HTML editor choices and queue the existing Resolve Bridge task."""
 import argparse
-from collections import defaultdict
 from datetime import datetime, timezone
 import importlib.util
 import json
@@ -52,30 +51,15 @@ def main():
     hashes = {f'{k}_sha256': module._sha(v) for k, v in paths.items()}
     style_hash = module._sha(caption_style)
     rows, counts = module.plan_titles(root, selection, paths['fcpxml'])
-    proposed = defaultdict(list)
-    for row in rows:
-        if row.get('proposed_style_id'):
-            proposed[row['proposed_style_id']].append(row)
-    print(f"\nExisting assignments: {counts['matched']}/{counts['total']}; pending: {counts['skipped']}")
-    keys = sorted(groups)
-    for i, key in enumerate(keys, 1):
-        chosen = groups[key]['static']['candidate']['selected_recipe_px']
-        print(f"  {i}: {key} | {chosen['font_family']} {chosen['font_face']} | sample: {groups[key].get('source_text', '')}")
-    approvals = {}
-    for key, members in sorted(proposed.items()):
-        default = str(keys.index(key)+1) if key in keys else None
-        print(f"\nUncertain group: {key} ({len(members)} captions). Proposal only, not a verified match.")
-        for row in members:
-            print(f"  #{row['ordinal']}  frame {row['start_frame']}  {row['text']} [{row['status']}]")
-        while True:
-            prompt = f'Choose group number (Enter = {default}, Q = cancel): ' if default else 'Choose group number (Q = cancel): '
-            answer = input(prompt).strip().lower() or default
-            if answer == 'q':
-                raise SystemExit('Cancelled. Nothing queued.')
-            if answer and answer.isdigit() and 1 <= int(answer) <= len(keys):
-                approvals[key] = keys[int(answer)-1]
-                break
-            print('Invalid group number.')
+    if (selection.get('selection_provenance') != 'human_editor_selected_in_html'
+            or selection.get('fcpxml_sha256') != hashes['fcpxml_sha256']
+            or selection.get('caption_style_sha256') != style_hash
+            or not isinstance(selection.get('confirmed_style_groups'), dict)):
+        raise SystemExit('Open the updated F09 HTML review for this FCPXML and export fresh selections.')
+    proposed = {row['proposed_style_id'] for row in rows if row.get('proposed_style_id')}
+    approvals = selection['confirmed_style_groups']
+    if set(approvals) != proposed or any(v not in groups for v in approvals.values()):
+        raise SystemExit('HTML fallback assignments incomplete or stale. Export fresh selections.')
     rows, counts = module.plan_titles(root, selection, paths['fcpxml'], approvals)
     if counts['ready'] != counts['total']:
         raise SystemExit(f'Incomplete assignment: {counts}')

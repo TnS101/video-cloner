@@ -112,13 +112,11 @@ def _static_writes(row: dict, pair: dict) -> dict:
     chosen = candidate['selected_recipe_px']
     writes = {'StyledText': row['text'], 'UseFrameFormatSettings': 1}
     writes.update(row['native_style'])
-    writes.update({'Font': chosen['font_family'], 'Style': chosen['font_face'],
+    writes.update({'Font': chosen.get('font_family') or '', 'Style': chosen.get('font_face') or '',
                    'Alpha1': float(chosen['fill_opacity_trial'])})
     fill = row.get('source_fill', {}).get('rgb')
     if fill is not None:
         writes.update({key: float(v)/255 for key,v in zip(('Red1','Green1','Blue1'),fill)})
-    if not writes['Font'] or not writes['Style']:
-        raise ValueError('selected_font_missing')
     # Disabled effects must really be disabled, not inherited from FCPXML.
     # A trial recipe is not evidence of a source outline. Require both the
     # existing F09 source-edge gate and an associated per-caption observation.
@@ -183,6 +181,27 @@ def _suggest_style(row: dict, events: list[dict], matched: list[dict], groups: d
     return "unresolved"
 
 
+def _direct_phrase_samples(event: dict, text: str, start: float, end: float) -> list[dict]:
+    """Use repeated whole-region reads when OCR omitted inter-word spaces.
+
+    This is only an alternative to the existing exact-label lookup, never a
+    partial/fuzzy word match. Case and punctuation must still agree.
+    """
+    if (len(text.split()) < 2 or event.get('role') != 'spoken_caption'
+            or len(event.get('tracklet_ids') or []) != 1):
+        return []
+    def compact(value):
+        return ''.join(str(value or '').split()).replace('’', "'")
+    direct = [o for o in event.get('observations', [])
+              if o.get('observation_provenance') == 'accepted_direct']
+    times = {float(o['timestamp']) for o in direct}
+    matches = [o for o in direct if compact(o.get('text')) == compact(text)]
+    positive = {float(o['timestamp']) for o in matches}
+    if len(positive) < 3 or len(positive)*2 <= len(times):
+        return []
+    return [o for o in matches if start <= float(o['timestamp']) < end]
+
+
 def plan_titles(root: Path, selections: dict, fcpxml: Path, approvals: dict | None = None) -> tuple[list[dict], dict]:
     """Preserve exact matches; propose uncertain groups for explicit owner choice."""
     reel = selections["reel_id"]
@@ -211,9 +230,12 @@ def plan_titles(root: Path, selections: dict, fcpxml: Path, approvals: dict | No
             raise ValueError(f"bad_xml_title:{ordinal}")
         # FCPXML percentage positions are normalized to frame HEIGHT (including X).
         center = [0.5 + float(coords[0]) * height / (100.0 * width), 0.5 + float(coords[1]) / 100.0]
-        matches = []
+        matches, phrase_matches = [], []
         for event in events:
-            if not event.get("style_profile_id") in selections["groups"] or _norm(event.get("text") or "") != _norm(text):
+            if event.get("style_profile_id") not in selections["groups"]:
+                continue
+            label_matches = _norm(event.get("text") or "") == _norm(text)
+            if not label_matches and not _direct_phrase_samples(event, text, start, end):
                 continue
             a, b = float(event["start"]), float(event["end"])
             gap = max(0.0, a - end, start - b)
@@ -221,7 +243,9 @@ def plan_titles(root: Path, selections: dict, fcpxml: Path, approvals: dict | No
                 continue
             centre_gap = abs((start + end) / 2.0 - (a + b) / 2.0)
             overlap = max(0.0, min(end, b) - max(start, a))
-            matches.append((gap, centre_gap, -overlap, event["style_profile_id"]))
+            (matches if label_matches else phrase_matches).append((gap, centre_gap, -overlap, event["style_profile_id"]))
+        if not matches:
+            matches = phrase_matches
         matches.sort()
         status = "matched"
         selected = None
@@ -346,6 +370,33 @@ def _attach_source_size_targets(rows: list[dict], events: list[dict], fps: float
                 if not (0 <= x1 < x2 <= source_width and 0 <= y1 < y2 <= source_height):
                     continue
                 candidates.append((obs, event.get('event_id'), [x1*sx, y1*sy, x2*sx, y2*sy]))
+        phrase_geometry = False
+        if not candidates:
+            # Whole-phrase OCR recovery does not change the coordinate map.
+            # Require a unique source region before borrowing its full bbox.
+            phrase_events = [(e, _direct_phrase_samples(e, row['text'], start, end))
+                             for e in events if e.get('style_profile_id') == row['style_id']]
+            phrase_events = [(e, obs) for e, obs in phrase_events if obs]
+            if len(phrase_events) > 1:
+                # Across a cut the same persistent title can have two OCR
+                # tracks. Use the one that dominates its visible interval;
+                # simultaneous or similarly long competing regions stay unknown.
+                durations = [max(0., min(end,float(e['end']))-max(start,float(e['start'])))
+                             for e, _ in phrase_events]
+                dominant = [i for i,d in enumerate(durations)
+                            if d > (end-start)/2 and d > sum(durations)-d]
+                if len(dominant) == 1:
+                    phrase_events = [phrase_events[dominant[0]]]
+            if len(phrase_events) == 1:
+                event, samples = phrase_events[0]
+                for obs in samples:
+                    b = obs.get('bbox')
+                    if not b or len(b) != 4:
+                        continue
+                    x1,y1,x2,y2 = map(float,b)
+                    if 0 <= x1 < x2 <= source_width and 0 <= y1 < y2 <= source_height:
+                        candidates.append((obs,event.get('event_id'),[x1*sx,y1*sy,x2*sx,y2*sy]))
+                        phrase_geometry = True
         if candidates:
             # Same selection principle as the successful native measurement probe.
             obs, event_id, bbox = max(candidates, key=lambda c: (
@@ -356,13 +407,13 @@ def _attach_source_size_targets(rows: list[dict], events: list[dict], fps: float
                 'coordinate_space': 'timeline_pixels_top_left',
                 'source_event_id': event_id, 'frame_index': obs.get('frame_index'),
                 'timestamp': obs['timestamp'], 'observation_count': len(candidates),
-                'basis': 'exact_text_same_style_in_interval_ocr_bbox'}
+                'basis': ('repeated_direct_whole_phrase_ocr_bbox' if phrase_geometry else 'exact_text_same_style_in_interval_ocr_bbox')}
             row['source_position_target'] = {
                 'bbox_xyxy_px': bbox,
                 'source_bbox_xyxy_px': list(map(float, obs['bbox'])),
                 'coordinate_space': 'timeline_pixels_top_left',
                 'source_event_id': event_id, 'timestamp': obs['timestamp'],
-                'basis': 'same_exact_text_observation_as_native_size_target',
+                'basis': ('same_direct_whole_phrase_observation_as_native_size_target' if phrase_geometry else 'same_exact_text_observation_as_native_size_target'),
             }
     # Do not assign one visual identity to two overlapping editable titles of
     # the same text. Retain only the position claim nearest the existing
@@ -499,7 +550,7 @@ def _measure_source_fills(root: Path, reel: str, rows: list[dict], groups: dict,
 
     def measure(row):
         chosen = groups[row['style_id']]['static']['candidate']['selected_recipe_px']
-        face = {'path': chosen['font_file'], 'index': chosen.get('font_index', 0),
+        face = {'path': chosen.get('font_file') or '', 'index': chosen.get('font_index', 0),
                 'reference_variable_weight': chosen.get('font_variable_weight'),
                 'variable_axes': groups[row['style_id']]['static']['candidate'].get('font_source', {}).get('variable_axes', [])}
         fallback = {'basis': 'legacy_fcpxml_fill_unverified', 'source_observation_count': 0}
@@ -593,11 +644,70 @@ def _native_text_bounds(text: Any, frame: int, width: int, height: int) -> tuple
     return r-l, t-b
 
 
+def _font_options(style_id: str, groups: dict, profiles: dict) -> list[dict]:
+    """Only editor-approved fonts first; native-probed emergency font last."""
+    pair = groups[style_id]['static']
+    options = []
+    def add(candidate, source, group):
+        recipe = candidate.get('selected_recipe_px') or {}
+        family, face = recipe.get('font_family'), recipe.get('font_face')
+        if not isinstance(family, str) or not isinstance(face, str):
+            return
+        family, face = family.strip(), face.strip()
+        if not family or not face or family == '--' or face == '--':
+            return
+        if not any((o['font'], o['face']) == (family, face) for o in options):
+            options.append({'font': family, 'face': face, 'source': source, 'group': group})
+    add(pair['candidate'], 'editor_primary', style_id)
+    rank = pair.get('fallback_rank')
+    if rank is not None:
+        candidates = profiles.get(style_id, {}).get('top_three_combinations') or []
+        if type(rank) is not int or not 1 <= rank <= len(candidates):
+            raise ValueError(f'invalid_editor_font_fallback_rank:{style_id}')
+        backup = candidates[rank-1]
+        if backup.get('integrated_status') != 'rendered_provisional_complete_candidate' or not backup.get('selected_recipe_px'):
+            raise ValueError(f'unrendered_editor_font_fallback:{style_id}')
+        add(backup, 'editor_approved_top3_backup', style_id)
+    for other in sorted(groups):
+        if other != style_id:
+            add(groups[other]['static']['candidate'], 'editor_selected_other_group', other)
+    add({'selected_recipe_px': {'font_family': 'Arial', 'font_face': 'Regular'}},
+        'emergency_readable_font_not_editor_selected', None)
+    return options
+
+
+def _resolve_native_font(text: Any, comp: Any, row: dict, writes: dict,
+                         style_writer: Any, options: list[dict]) -> dict:
+    """A file/SetInput readback is not proof that Fusion can render a font.
+
+    Probe the real caption after Unlock at a safe centered size to isolate font
+    availability from placement. Restore the original geometry before fitting.
+    """
+    frame = int((comp.GetAttrs() or {}).get('COMPN_RenderStart', 0)) + row['duration']//2
+    probe_size = min(0.02, 0.8 / max(1, len(row['text'])))
+    style_writer(text, {'Size': probe_size, 'Center': [0.5, 0.5]})
+    attempts = []
+    for option in options:
+        try:
+            style_writer(text, {'Font': option['font'], 'Style': option['face']})
+            bounds = _native_text_rect(text, frame, row['frame_width'], row['frame_height'])
+        except Exception as exc:
+            attempts.append({**option, 'error': f'{type(exc).__name__}: {exc}'})
+            continue
+        style_writer(text, {'Size': writes['Size'], 'Center': writes['Center']})
+        return {'requested_font': writes['Font'], 'requested_face': writes['Style'],
+                'effective_font': option['font'], 'effective_face': option['face'],
+                'basis': option['source'], 'source_group': option['group'],
+                'probe_bounds_lbrt': list(bounds), 'rejected': attempts}
+    # Do not mark an empty replacement applied or disable its original Basic Title.
+    raise RuntimeError(f'no_native_renderable_font:{row["ordinal"]}:{attempts!r}')
+
+
 def _fit_static_size(flash: Any, text: Any, comp: Any, row: dict, seed: float,
                      group_scales: dict) -> dict:
     """Measure the selected font in Fusion, then adjust size with aspect ratio intact."""
     target = row.get('source_size_target')
-    group = row['style_id']
+    group = row.get('font_calibration_key', row['style_id'])
     result = {'seed_fusion_size': seed, 'final_fusion_size': seed, 'source_target': target}
     if target is None and row.get('size_fallback_reason'):
         result['reason'] = row['size_fallback_reason']
@@ -780,7 +890,8 @@ def _write(flash: Any, tool: Any, key: str, value: Any, ordinal: int) -> None:
 
 def _configure_caption(flash: Any, item: Any, row: dict, recipe: dict,
                        oss002_style_writer: Any, static_only: bool = False,
-                       group_scales: dict | None = None) -> dict:
+                       group_scales: dict | None = None,
+                       font_options: list[dict] | None = None) -> dict:
     ordinal = row['ordinal']
     comp, ci = flash.get_or_create_comp(item)
     if comp is None:
@@ -818,7 +929,18 @@ def _configure_caption(flash: Any, item: Any, row: dict, recipe: dict,
         family, face = writes['Font'], writes['Style']
         # Reuse the already-proven OSS002 full static style setter/readback.
         # Its input semantics include Text+ shading elements 1/2/3 and point inputs.
-        oss002_style_writer(text, writes)
+        font_fit = None
+        if static_only:
+            # Write non-font inputs first, then test the requested family/face
+            # and editor-approved fallbacks in the actual unlocked Text+ node.
+            oss002_style_writer(text, {k: v for k, v in writes.items() if k not in ('Font', 'Style')})
+            font_fit = _resolve_native_font(text, comp, row, writes, oss002_style_writer, font_options or [])
+            family, face = font_fit['effective_font'], font_fit['effective_face']
+            row['font_calibration_key'] = (row['style_id'], family, face)
+        else:
+            if not family or not face:
+                raise ValueError('selected_font_missing')
+            oss002_style_writer(text, writes)
 
         size_fit = None
         if static_only and group_scales is not None:
@@ -831,6 +953,9 @@ def _configure_caption(flash: Any, item: Any, row: dict, recipe: dict,
         if static_only:
             _write(flash, merge, 'Blend', 1.0, ordinal)
             _write(flash, merge, 'Size', 1.0, ordinal)
+            frame = int((comp.GetAttrs() or {}).get('COMPN_RenderStart', 0)) + row['duration']//2
+            # Verify the final native glyph bounds before disabling the Basic Title.
+            font_fit['final_bounds_lbrt'] = list(_native_text_rect(text, frame, row['frame_width'], row['frame_height']))
         else:
             frames = _pop_frame_values(int(row['duration']))
             for channel, pos in (('Blend', 0), ('Size', 1)):
@@ -846,7 +971,7 @@ def _configure_caption(flash: Any, item: Any, row: dict, recipe: dict,
                     if result.get('ok') is not True or not flash.numeric_close(result.get('value'), frames[frame][pos], .001):
                         raise RuntimeError(f'caption_pop_keyframe_readback_failed:{ordinal}:{channel}:{frame}')
         return {'ordinal': ordinal, 'style_id': row['style_id'], 'duration': row['duration'],
-                'font': family, 'face': face, 'text': row['text'],
+                'font': family, 'face': face, 'text': row['text'], 'font_fit': font_fit,
                 'native_preset': None if static_only else 'Bold Pop', 'native_frame_sampled': not static_only and row['duration'] > 5,
                 'animation_visibility_policy': ('static_full_hold' if static_only else 'short_pop_no_fade' if row['duration'] <= 5 else
                                                 'native_size_with_full_opacity' if row['duration'] < 10 else
@@ -913,7 +1038,7 @@ def run(resolve: Any, context: dict) -> dict:
             if pair['static']['decision'] != 'candidate':
                 raise ValueError(f'missing_editor_static_choice:{style_id}')
             recipe = pair['static']['candidate']['selected_recipe_px']
-            if not Path(recipe['font_file']).is_file():
+            if not static_only and not Path(recipe['font_file']).is_file():
                 raise ValueError(f'invalid_editor_style_or_font:{style_id}')
             if not static_only:
                 anim = pair['animation']
@@ -922,6 +1047,17 @@ def run(resolve: Any, context: dict) -> dict:
                     raise ValueError(f'invalid_editor_animation:{style_id}')
         if static_only and _sha(root / 'data' / reel / 'analysis' / f'{reel}_caption_style.json') != payload['caption_style_sha256']:
             raise ValueError('caption_style_changed_since_owner_review')
+        if static_only:
+            approvals = selections.get('confirmed_style_groups')
+            if (selections.get('selection_provenance') != 'human_editor_selected_in_html'
+                    or selections.get('fcpxml_sha256') != _sha(paths['fcpxml'])
+                    or selections.get('caption_style_sha256') != payload['caption_style_sha256']
+                    or not isinstance(approvals, dict)
+                    or approvals != payload.get('confirmed_style_groups')):
+                raise ValueError('stale_or_missing_html_caption_assignments')
+            profiles = _json(paths['static']).get('visual_proofs_by_profile') or {}
+            native_font_options = {gid: _font_options(gid, selections['groups'], profiles)
+                                   for gid in selections['groups']}
         rows, counts = plan_titles(root, selections, paths['fcpxml'], payload.get('confirmed_style_groups'))
         result['mapping'] = counts
         if counts['ready'] < 1 or (static_only and counts['ready'] != counts['total']):
@@ -1013,6 +1149,8 @@ def run(resolve: Any, context: dict) -> dict:
                 inserted[spec['ordinal']] = item
         result['carrier_clips_inserted'] = len(inserted)
         applied = []
+        if static_only:
+            result['font_fits'] = []
         group_scales = {} if static_only else None
         # Process measured rows first so uncertain rows can reuse actual calibration.
         apply_order = sorted(selected_rows, key=lambda r: not bool(r.get('source_size_target'))) if static_only else selected_rows
@@ -1020,7 +1158,11 @@ def run(resolve: Any, context: dict) -> dict:
             ordinal = row['ordinal']
             applied.append(_configure_caption(flash, inserted[ordinal], row,
                                              selections['groups'][row['style_id']],
-                                             native_rep.canary._set_static_style, static_only, group_scales))
+                                             native_rep.canary._set_static_style, static_only, group_scales,
+                                             native_font_options[row['style_id']] if static_only else None))
+            if static_only:
+                result['font_fits'].append({'ordinal': ordinal, 'text': row['text'], 'style_id': row['style_id'],
+                                            **applied[-1]['font_fit']})
             old = dup_matches[ordinal]['item']
             if old.SetClipEnabled(False) is False or native_rep.canary._clip_enabled(old) is not False:
                 raise RuntimeError(f'derivative_basic_title_disable_failed:{ordinal}')
@@ -1042,6 +1184,7 @@ def run(resolve: Any, context: dict) -> dict:
         if not manager.SaveProject():
             raise RuntimeError('save_project_failed')
         if static_only:
+            result['font_fit_counts'] = dict(Counter(a['font_fit']['basis'] for a in applied))
             result['color_fits'] = [{'ordinal': a['ordinal'], 'text': a['text'], 'style_id': a['style_id'],
                                      'applied_fill_rgb': a['applied_fill_rgb'], **a['source_fill']} for a in applied]
             result['position_fit_counts'] = dict(Counter(a['position_fit']['basis'] for a in applied))

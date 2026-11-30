@@ -1314,6 +1314,41 @@ def apply_carrier_textplus_v2(
     return result
 
 
+
+def _f09_after_successful_phase6(resolve: Any, root: Path, payload: Mapping[str, Any], run_id: str, contract: Mapping[str, Any]) -> dict[str, Any]:
+    """Run installed F09 in this Bridge action, read-only to Resolve and Editing DNA."""
+    try:
+        manifest = _read_json(contract["manifest_path"], "f09_manifest")
+        video_id = str(manifest.get("video_id") or "").strip()
+        if not video_id or video_id in {".", ".."} or any(char in video_id for char in ("/", "\\")):
+            raise ValueError("f09_manifest_video_id_missing_or_invalid")
+        module_path = root / "resolve_workspace" / "modules" / "vc_f09_caption_match.py"
+        if not module_path.is_file():
+            raise FileNotFoundError("f09_handler_not_installed")
+        spec = importlib.util.spec_from_file_location("vc_f09_auto_after_phase6", module_path)
+        if spec is None or spec.loader is None:
+            raise ImportError("f09_handler_import")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        f09_command = {
+            "task": "F09_CAPTION_LIBRARY_TOP3_V1",
+            "mode": "f09_caption_library_top3",
+            "payload": {
+                "repository_root": str(root),
+                "video_id": video_id,
+                "fcpxml_path": str(contract["fcpxml"]),
+                "project_id": str(payload.get("expected_project") or ""),
+            },
+        }
+        report = module.run(resolve, {"run_id": run_id, "command": f09_command})
+        if not isinstance(report, dict):
+            raise TypeError("f09_report_not_object")
+        animation = report.get("animation_top3") or {}
+        status = "complete" if (report.get("ok") is True and animation.get("status") == "editor_choices_generated") else "incomplete"
+        return {"status": status, "report": report}
+    except Exception as exc:
+        return {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+
 def run(resolve: Any, context: dict[str, Any]) -> dict[str, Any]:
     run_id = str(context.get("run_id") or "")
     last_verified_step = "command_received"
@@ -1548,4 +1583,6 @@ def run(resolve: Any, context: dict[str, Any]) -> dict[str, Any]:
             result["target_mismatch"] = {"code": exc.code, **exc.details}
         result["last_verified_step"] = last_verified_step
         result["failed_layer"] = current_layer
+    if result.get("ok") is True:
+        result["f09_caption_top3"] = _f09_after_successful_phase6(resolve, root, payload, run_id, contract)
     return result
