@@ -13,6 +13,7 @@ def main():
     parser.add_argument('reel')
     parser.add_argument('project')
     parser.add_argument('--fcpxml', type=Path, help='FCPXML of the imported source timeline')
+    parser.add_argument('--compiler-report', type=Path, help='Compiler report for this exact FCPXML (default: sibling *_report.json)')
     parser.add_argument('--review-inputs-dir', type=Path, help='Previously reviewed selection and matching Top 3 inputs')
     args = parser.parse_args()
     root = Path.cwd().resolve()
@@ -30,6 +31,9 @@ def main():
              'fcpxml': base / 'davinci' / f'{reel}_mvp_timeline.fcpxml'}
     if args.fcpxml:
         paths['fcpxml'] = args.fcpxml.resolve()
+    compiler_report = args.compiler_report.resolve() if args.compiler_report else paths['fcpxml'].with_name(paths['fcpxml'].stem + '_report.json')
+    if args.compiler_report or compiler_report.is_file():
+        paths['compiler_report'] = compiler_report
     if args.review_inputs_dir:
         reviewed = args.review_inputs_dir.resolve()
         paths.update(selection=reviewed / 'editor_selections.json',
@@ -50,6 +54,8 @@ def main():
     caption_style = base / 'analysis' / f'{reel}_caption_style.json'
     hashes = {f'{k}_sha256': module._sha(v) for k, v in paths.items()}
     style_hash = module._sha(caption_style)
+    if 'compiler_report' in paths:
+        module._compiler_layout_authority(paths['compiler_report'], hashes['fcpxml_sha256'], style_hash, reel)
     rows, counts = module.plan_titles(root, selection, paths['fcpxml'])
     if (selection.get('selection_provenance') != 'human_editor_selected_in_html'
             or selection.get('fcpxml_sha256') != hashes['fcpxml_sha256']

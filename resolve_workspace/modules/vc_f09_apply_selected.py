@@ -440,6 +440,170 @@ def _attach_source_size_targets(rows: list[dict], events: list[dict], fps: float
             accepted.append(row)
 
 
+def _compiler_layout_authority(path: Path, fcpxml_sha: str, style_sha: str, reel: str) -> dict:
+    """Consume final compiler ownership/layout, never the pre-reconciliation pilot groups."""
+    report = _json(path)
+    if (report.get('success') is not True or report.get('video_id') != reel
+            or (report.get('output') or {}).get('sha256') != fcpxml_sha
+            or (report.get('inputs') or {}).get('caption_style_sha256') != style_sha):
+        raise ValueError('compiler_report_does_not_match_current_fcpxml_and_caption_style')
+    return report.get('caption_authority') or {}
+
+
+def _attach_coupled_layout_targets(rows: list[dict], authority: dict, events: list[dict],
+                                   fps: float, mapping: dict) -> dict:
+    """Use one observed composition pose, rather than independently sampled word poses.
+
+    Keep distinct titles, styles, timing and lanes. A static title can consume one
+    pose only; a competing state cannot overwrite the pose of a persistent member.
+    Partial prefix boxes may supply a left edge and visible-bottom proxy, never size.
+    """
+    layouts = authority.get('coupled_layouts') or []
+    result = {'basis': 'compiler_same_frame_layout' if layouts else 'no_compiler_layout_evidence',
+              'states': [], 'z_order_policy': 'existing_track_allocation_no_inferred_source_z_order',
+              'lifecycle_policy': 'unchanged_compiler_member_windows'}
+    if mapping['basis'] != 'same_aspect_full_frame':
+        result['basis'] = mapping['reason']
+        return result
+    sw, sh = mapping['source_frame_size_px']; sx, sy = mapping['scale_xy']
+    def row_key(row):
+        return row['text'], row['start_frame'], row['start_frame']+row['duration'], row['lane']
+    by_key = {}
+    for row in rows:
+        by_key.setdefault(row_key(row), []).append(row)
+    by_id = {}
+    for cue in authority.get('execution') or []:
+        matches = by_key.get((cue['text'], cue['start_frame'], cue['end_frame'], cue['lane']), [])
+        if len(matches) == 1:
+            by_id[cue['id']] = matches[0]
+    event_by_id = {e.get('event_id'): e for e in events}
+    claimed = set()
+    # Prefer the largest simultaneously observed set of complete text areas;
+    # then fewer partial reads and repeated support, not transcript order.
+    def rank(g):
+        members = g['members']
+        return (-sum(m['geometry_status'] == 'whole_text_bbox_proxy' for m in members),
+                sum(m['geometry_status'] != 'whole_text_bbox_proxy' for m in members),
+                -len(g['source_frame_support']), g['snapshot_source_frame'], g['pattern_id'])
+    for group in sorted(layouts, key=rank):
+        members = group['members']; ids = {m['id'] for m in members}
+        decision = {'pattern_id': group['pattern_id'], 'snapshot_source_frame': group['snapshot_source_frame'],
+                    'snapshot_seconds': group['snapshot_seconds'], 'reading_order_rows': group['reading_order_rows'],
+                    'group_anchor_normalized_frame': group['group_anchor_normalized_frame'],
+                    'group_bbox_source_px': group['group_bbox_source_px'],
+                    'members': [], 'z_order': group['z_order'], 'shared_motion': group['shared_motion']}
+        result['states'].append(decision)
+        if claimed & ids:
+            decision['status'] = 'alternate_state_of_persistent_member'
+            continue
+        if (group['coordinate_space'] != 'source_frame_top_left'
+                or list(group['source_frame_size_px']) != [sw, sh]
+                or group['timeline_fps'] != fps
+                or len(set(group['source_frame_support'])) < 2
+                or group['snapshot_source_frame'] not in group['source_frame_support']):
+            decision['status'] = 'incompatible_geometry_or_snapshot'
+            continue
+        timestamp = group['snapshot_seconds']
+        pairs = [(m, by_id.get(m['id'])) for m in members]
+        if any(r is None or not r.get('style_id') or r['text'] != m['text']
+               or m['window'] != [r['start_frame'], r['start_frame']+r['duration']]
+               or not m['window'][0] <= timestamp*fps < m['window'][1]
+               for m,r in pairs):
+            decision['status'] = 'member_identity_or_co_visibility_unverified'
+            continue
+        plans = []
+        for member,row in pairs:
+            x1,y1,x2,y2 = map(float,member['bbox_source_px'])
+            if not (0 <= x1 < x2 <= sw and 0 <= y1 < y2 <= sh):
+                continue
+            bbox = [x1*sx,y1*sy,x2*sx,y2*sy]
+            # Never revive an ambiguous independent claim held by another
+            # overlapping title outside the final compiler membership.
+            if any(other is not row and other['ordinal'] not in {r['ordinal'] for _,r in pairs}
+                   and (other.get('source_position_target') or {}).get('source_event_id') == member['event_id']
+                   and row['start_frame'] < other['start_frame']+other['duration']
+                   and other['start_frame'] < row['start_frame']+row['duration'] for other in rows):
+                continue
+            target = {'bbox_xyxy_px': bbox, 'source_bbox_xyxy_px': [x1,y1,x2,y2],
+                      'source_event_id': member['event_id'], 'timestamp': timestamp,
+                      'coordinate_space': 'timeline_pixels_top_left',
+                      'composition_pattern_id': group['pattern_id'],
+                      'composition_member_id': member['id'], 'basis': 'same_frame_compiler_composition_bbox'}
+            if member['geometry_status'] == 'whole_text_bbox_proxy':
+                plans.append((member,row,target,'full_bbox'))
+                continue
+            # A partial prefix can establish the left edge, not its full width
+            # or center. Only use it on a repeatedly aligned same-row partner,
+            # without replacing an already measured complete-text target.
+            prefix, full = _norm(member['observed_text']), _norm(member['text'])
+            if (row.get('source_position_target') or len(prefix) < 3 or len(prefix)*2 < len(full)
+                    or not full.startswith(prefix) or prefix == full):
+                continue
+            peers = {i for line in group['reading_order_rows'] if member['id'] in line for i in line if i != member['id']}
+            complete_peers = {m['id'] for m in members if m['geometry_status'] == 'whole_text_bbox_proxy'} & peers
+            baseline_peers = {next(iter({rel['source_identity'],rel['target_identity']}-{member['id']}))
+                              for rel in group['spatial_relationships']
+                              if rel['relationship_type'] == 'SAME_BASELINE'
+                              and rel['consistency'] == 'STATIC_RELATIONSHIP'
+                              and member['id'] in (rel['source_identity'],rel['target_identity'])
+                              and rel['source_identity'] != rel['target_identity']
+                              and rel['supporting_frame_count'] >= 2} & complete_peers
+            event = event_by_id.get(member['event_id']) or {}
+            support = set(group['source_frame_support'])
+            prefix_frames = {round(float(o['timestamp'])*group['source_fps']) for o in event.get('observations', [])
+                             if len(_norm(o.get('text') or '')) >= 3
+                             and full.startswith(_norm(o.get('text') or ''))
+                             and _norm(o.get('text') or '') != full} & support
+            if baseline_peers and len(prefix_frames) >= 2:
+                target.update(basis='same_row_partial_prefix_left_and_bottom_proxy',
+                              baseline_peer_ids=sorted(baseline_peers), prefix_support_frames=sorted(prefix_frames))
+                plans.append((member,row,target,'partial_left_bottom'))
+        # A composition needs at least two complete regions; don't turn an
+        # isolated observation into a group override. Partial members stay explicit.
+        full_planned_ids = {m['id'] for m,_,_,kind in plans if kind == 'full_bbox'}
+        plans = [p for p in plans if p[3] == 'full_bbox'
+                 or full_planned_ids.intersection(p[2]['baseline_peer_ids'])]
+        if len(full_planned_ids) < 2:
+            decision['status'] = 'insufficient_complete_member_geometry'
+            continue
+        decision['status'] = 'selected_static_pose'
+        planned_ids = {m['id'] for m,_,_,_ in plans}
+        baseline_ids = set()
+        for rel in group['spatial_relationships']:
+            pair = {rel['source_identity'], rel['target_identity']}
+            if (rel['relationship_type'] == 'SAME_BASELINE'
+                    and rel['consistency'] == 'STATIC_RELATIONSHIP'
+                    and rel['supporting_frame_count'] >= 2
+                    and pair <= planned_ids
+                    and any(pair <= set(line) for line in group['reading_order_rows'])):
+                baseline_ids.update(pair)
+        claimed.update(ids)
+        for member,row,target,kind in plans:
+            prior = row.get('source_position_target')
+            if kind == 'full_bbox':
+                if member['id'] in baseline_ids:
+                    target['position_anchor_mode'] = 'center_x_visible_bottom_y'
+                row['source_position_target'] = target
+                # Preserve the individual calibration reference for unrelated
+                # unmeasured captions; a group snapshot is a placement authority.
+                row['composition_previous_size_target'] = row.get('source_size_target')
+                row['source_size_target'] = {**target, 'width_px': target['bbox_xyxy_px'][2]-target['bbox_xyxy_px'][0],
+                    'height_px': target['bbox_xyxy_px'][3]-target['bbox_xyxy_px'][1],
+                    'frame_index': member['analyzer_frame_index'], 'observation_count': len(group['source_frame_support'])}
+                row.pop('position_fallback_reason', None)
+                row.pop('size_fallback_reason', None)
+            else:
+                row['composition_partial_anchor'] = target
+            decision['members'].append({'ordinal': row['ordinal'], 'id': member['id'], 'text': row['text'],
+                                       'mode': kind, 'window': member['window'], 'target': target,
+                                       'previous_position_target': prior})
+        for member,row in pairs:
+            if not any(m['id'] == member['id'] for m in decision['members']):
+                decision['members'].append({'ordinal': row['ordinal'], 'id': member['id'], 'text': row['text'],
+                                           'mode': 'preserve_existing_geometry', 'window': member['window']})
+    return result
+
+
 def _measure_source_fills(root: Path, reel: str, rows: list[dict], groups: dict, fps: float) -> dict:
     """Refine per-caption solid fill from existing OCR regions, without another OCR pass.
 
@@ -732,7 +896,10 @@ def _fit_static_size(flash: Any, text: Any, comp: Any, row: dict, seed: float,
                 result['height_ratio_after'] = after[1]/target['height_px']
                 # Only use actual observed size response as evidence for fallback.
                 if abs(log(after[0]/w)-log(ratio)) < .25 and abs(log(after[1]/h)-log(ratio)) < .25:
-                    group_scales.setdefault(group, []).append(ratio)
+                    calibration = row.get('composition_previous_size_target', target)
+                    if calibration is not None:
+                        calibration_ratio = sqrt((calibration['width_px']/w) * (calibration['height_px']/h))
+                        group_scales.setdefault(group, []).append(calibration_ratio)
             except Exception as exc:
                 result['post_measurement_error'] = f'{type(exc).__name__}: {exc}'
             return result
@@ -754,12 +921,13 @@ def _fit_static_size(flash: Any, text: Any, comp: Any, row: dict, seed: float,
 
 def _fit_static_position(text: Any, comp: Any, row: dict, center: list[float],
                          style_writer: Any) -> dict:
-    """Translate the native glyph bounds, after sizing, to source OCR center.
+    """Translate native glyph bounds to the source center or proven row-edge proxy.
 
     Source boxes are top-left XYXY; Fusion DoD is bottom-left LBRT. This is
     static placement only, not a reconstruction of source position animation.
     """
-    target = row.get('source_position_target')
+    partial = row.get('composition_partial_anchor') if not row.get('source_position_target') else None
+    target = row.get('source_position_target') or partial
     result = {'basis': 'legacy_fcpxml_position_unverified', 'source_target': target,
               'seed_center': list(center), 'final_center': list(center)}
     if target is None:
@@ -769,18 +937,28 @@ def _fit_static_position(text: Any, comp: Any, row: dict, center: list[float],
     frame = int((comp.GetAttrs() or {}).get('COMPN_RenderStart', 0)) + row['duration']//2
     x1,y1,x2,y2 = target['bbox_xyxy_px']
     tx,ty = (x1+x2)/2, height-(y1+y2)/2
-    result['target_center_px_bottom_left'] = [tx,ty]
+    bottom_aligned = bool(partial or target.get('position_anchor_mode') == 'center_x_visible_bottom_y')
+    success_basis = ('native_dod_partial_prefix_anchor' if partial else
+                     'native_dod_coupled_row_bottom_proxy' if bottom_aligned else None)
+    if partial:
+        tx,ty = x1,height-y2
+        result['target_left_bottom_px'] = [tx,ty]
+    elif bottom_aligned:
+        ty = height-y2
+        result['target_center_x_bottom_y_px'] = [tx,ty]
+    else:
+        result['target_center_px_bottom_left'] = [tx,ty]
     try:
         l,b,r,t = _native_text_rect(text, frame, width, height)
     except Exception as exc:
         result['reason'] = f'native_measurement_failed:{type(exc).__name__}:{exc}'
         return result
-    cx,cy = (l+r)/2, (b+t)/2
+    cx,cy = (l if partial else (l+r)/2), (b if bottom_aligned else (b+t)/2)
     dx,dy = tx-cx,ty-cy
     error = hypot(dx,dy)
     result.update(native_before_lbrt=[l,b,r,t], error_before_px=error)
     if error <= 1:
-        result.update(basis='native_dod_already_at_source_center', native_after_lbrt=[l,b,r,t], error_after_px=error)
+        result.update(basis=success_basis or 'native_dod_already_at_source_center', native_after_lbrt=[l,b,r,t], error_after_px=error)
         return result
     proposed = [center[0]+dx/width, center[1]+dy/height]
     if not all(0 <= v <= 1 for v in proposed):
@@ -790,7 +968,8 @@ def _fit_static_position(text: Any, comp: Any, row: dict, center: list[float],
     try:
         style_writer(text, {'Center': proposed})
         al,ab,ar,at = _native_text_rect(text, frame, width, height)
-        after_error = hypot(tx-(al+ar)/2, ty-(ab+at)/2)
+        acx,acy = (al if partial else (al+ar)/2), (ab if bottom_aligned else (ab+at)/2)
+        after_error = hypot(tx-acx, ty-acy)
         # A pure translation must not resize text or increase position error.
         # Allow raster rounding at the native bounds, not arbitrary offsets.
         if after_error >= error or abs((ar-al)-(r-l)) > 2 or abs((at-ab)-(t-b)) > 2:
@@ -800,7 +979,7 @@ def _fit_static_position(text: Any, comp: Any, row: dict, center: list[float],
         style_writer(text, {'Center': list(center)})
         result['reason'] = f'position_correction_reverted:{type(exc).__name__}:{exc}'
         return result
-    result.update(basis='native_dod_translated_to_source_ocr_center', final_center=proposed,
+    result.update(basis=success_basis or 'native_dod_translated_to_source_ocr_center', final_center=proposed,
                   native_after_lbrt=[al,ab,ar,at], error_after_px=after_error)
     return result
 
@@ -1076,6 +1255,15 @@ def run(resolve: Any, context: dict) -> dict:
                 row['frame_height'] = counts['height']
             _attach_source_size_targets(selected_rows, analysis['caption_style_events'], fps,
                                         counts['width'], counts['height'], mapping)
+            authority = {}
+            if payload.get('compiler_report_path'):
+                compiler_path = _inside(root, payload['compiler_report_path'])
+                if _sha(compiler_path) != payload.get('compiler_report_sha256'):
+                    raise ValueError('compiler_report_changed_since_queue')
+                authority = _compiler_layout_authority(compiler_path, payload['fcpxml_sha256'],
+                                                       payload['caption_style_sha256'], reel)
+            result['composition_application'] = _attach_coupled_layout_targets(
+                selected_rows, authority, analysis['caption_style_events'], fps, mapping)
             fills = _source_fills_from_ocr_python(root, reel, selected_rows, selections['groups'], fps)
             for row in selected_rows:
                 row['source_fill'] = fills[str(row['ordinal'])]
@@ -1184,6 +1372,15 @@ def run(resolve: Any, context: dict) -> dict:
         if not manager.SaveProject():
             raise RuntimeError('save_project_failed')
         if static_only:
+            applied_by_ordinal = {a['ordinal']: a for a in applied}
+            for state in result['composition_application']['states']:
+                for member in state['members']:
+                    fitted = applied_by_ordinal[member['ordinal']]
+                    member['physical_overlay_track'] = tracks[member['ordinal']]
+                    member['native_after_lbrt'] = fitted['font_fit']['final_bounds_lbrt']
+                    member['position_basis'] = fitted['position_fit']['basis']
+                    member['position_error_after_px'] = fitted['position_fit'].get('error_after_px')
+                    member['size_basis'] = fitted['size_fit']['basis']
             result['font_fit_counts'] = dict(Counter(a['font_fit']['basis'] for a in applied))
             result['color_fits'] = [{'ordinal': a['ordinal'], 'text': a['text'], 'style_id': a['style_id'],
                                      'applied_fill_rgb': a['applied_fill_rgb'], **a['source_fill']} for a in applied]
