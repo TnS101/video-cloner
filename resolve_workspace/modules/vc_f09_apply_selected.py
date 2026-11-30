@@ -283,13 +283,51 @@ def plan_titles(root: Path, selections: dict, fcpxml: Path, approvals: dict | No
 
 
 
+def _source_geometry_mapping(video_info: dict, width: int, height: int,
+                             tree: ET.Element) -> dict:
+    """The production FCPXML uses a full-frame, same-aspect video proxy.
+
+    Do not infer a crop, letterbox offset or stretch from dimensions alone.
+    Explicit media geometry outside this path remains unverified.
+    """
+    source_width, source_height = video_info.get('width'), video_info.get('height')
+    mapping = {'source_frame_size_px': [source_width, source_height],
+               'timeline_frame_size_px': [width, height], 'basis': 'unverified'}
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+               and isfinite(v) and v > 0 and int(v) == v
+               for v in (source_width, source_height)):
+        mapping['reason'] = 'missing_or_invalid_source_frame_dimensions'
+        return mapping
+    if source_width * height != source_height * width:
+        mapping['reason'] = 'source_timeline_aspect_ratio_differs'
+        return mapping
+    video_refs = {asset.get('id') for asset in tree.findall('./resources/asset')
+                  if asset.get('hasVideo') == '1'}
+    for clip in tree.findall('.//sequence/spine//asset-clip'):
+        if clip.get('ref') in video_refs and any(
+                child.tag in {'adjust-transform', 'adjust-crop', 'adjust-conform', 'adjust-orientation'}
+                for child in clip):
+            mapping['reason'] = 'explicit_media_geometry_mapping_unverified'
+            return mapping
+    mapping.update(basis='same_aspect_full_frame',
+                   scale_xy=[width / source_width, height / source_height])
+    return mapping
+
+
 def _attach_source_size_targets(rows: list[dict], events: list[dict], fps: float,
-                                width: int, height: int) -> None:
-    """Use existing exact-text, same-style OCR observations in the caption interval.
+                                width: int, height: int, mapping: dict) -> None:
+    """Select existing OCR observations in source pixels; map once to timeline pixels.
 
     OCR bounds are approximate visual evidence, not nominal font size or a glyph mask.
     Never borrow geometry from a different occurrence of the same word.
     """
+    if mapping['basis'] != 'same_aspect_full_frame':
+        for row in rows:
+            row['position_fallback_reason'] = mapping['reason']
+            row['size_fallback_reason'] = mapping['reason']
+        return
+    source_width, source_height = mapping['source_frame_size_px']
+    sx, sy = mapping['scale_xy']
     for row in rows:
         start = row['start_frame'] / fps
         end = start + row['duration'] / fps
@@ -305,19 +343,24 @@ def _attach_source_size_targets(rows: list[dict], events: list[dict], fps: float
                 if not (start <= t < end and b and len(b) == 4):
                     continue
                 x1, y1, x2, y2 = map(float, b)
-                if not (0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height):
+                if not (0 <= x1 < x2 <= source_width and 0 <= y1 < y2 <= source_height):
                     continue
-                candidates.append((obs, event.get('event_id'), x2-x1, y2-y1))
+                candidates.append((obs, event.get('event_id'), [x1*sx, y1*sy, x2*sx, y2*sy]))
         if candidates:
             # Same selection principle as the successful native measurement probe.
-            obs, event_id, w, h = max(candidates, key=lambda c: (
+            obs, event_id, bbox = max(candidates, key=lambda c: (
                 c[0].get('caption_score', 0), -abs(float(c[0]['timestamp'])-(start+end)/2)))
-            row['source_size_target'] = {'width_px': w, 'height_px': h,
+            x1, y1, x2, y2 = bbox
+            row['source_size_target'] = {'width_px': x2-x1, 'height_px': y2-y1,
+                'source_bbox_xyxy_px': list(map(float, obs['bbox'])),
+                'coordinate_space': 'timeline_pixels_top_left',
                 'source_event_id': event_id, 'frame_index': obs.get('frame_index'),
                 'timestamp': obs['timestamp'], 'observation_count': len(candidates),
                 'basis': 'exact_text_same_style_in_interval_ocr_bbox'}
             row['source_position_target'] = {
-                'bbox_xyxy_px': list(map(float, obs['bbox'])),
+                'bbox_xyxy_px': bbox,
+                'source_bbox_xyxy_px': list(map(float, obs['bbox'])),
+                'coordinate_space': 'timeline_pixels_top_left',
                 'source_event_id': event_id, 'timestamp': obs['timestamp'],
                 'basis': 'same_exact_text_observation_as_native_size_target',
             }
@@ -556,6 +599,8 @@ def _fit_static_size(flash: Any, text: Any, comp: Any, row: dict, seed: float,
     target = row.get('source_size_target')
     group = row['style_id']
     result = {'seed_fusion_size': seed, 'final_fusion_size': seed, 'source_target': target}
+    if target is None and row.get('size_fallback_reason'):
+        result['reason'] = row['size_fallback_reason']
     if target is not None:
         frame = int((comp.GetAttrs() or {}).get('COMPN_RenderStart', 0)) + row['duration']//2
         try:
@@ -851,7 +896,7 @@ def run(resolve: Any, context: dict) -> dict:
         selections = _json(paths['selection'])
         reel = selections.get('reel_id')
         if (selections.get('schema') != 'vc_f09.editor_selections.v1'
-                or selections.get('selection_provenance') != 'human_editor_selected_in_powershell'
+                or selections.get('selection_provenance') not in ('human_editor_selected_in_powershell', 'human_editor_selected_in_html')
                 or selections.get('apply_status') != 'not_applied_to_resolve'
                 or reel != payload['reel_id'] or not selections.get('groups')):
             raise ValueError('editor_selection_identity')
@@ -886,11 +931,15 @@ def run(resolve: Any, context: dict) -> dict:
         result['confirmed_style_groups'] = payload.get('confirmed_style_groups', {})
         selected_rows = [row for row in rows if row['style_id']]
         if static_only:
-            events = _json(root / 'data' / reel / 'analysis' / f'{reel}_caption_style.json')['caption_style_events']
-            fps = 1 / _time(ET.parse(paths['fcpxml']).find('./resources/format').get('frameDuration'))
+            analysis = _json(root / 'data' / reel / 'analysis' / f'{reel}_caption_style.json')
+            tree = ET.parse(paths['fcpxml']).getroot()
+            fps = 1 / _time(tree.find('./resources/format').get('frameDuration'))
+            mapping = _source_geometry_mapping(analysis.get('video_info') or {}, counts['width'], counts['height'], tree)
+            result['source_geometry_mapping'] = mapping
             for row in selected_rows:
                 row['frame_height'] = counts['height']
-            _attach_source_size_targets(selected_rows, events, fps, counts['width'], counts['height'])
+            _attach_source_size_targets(selected_rows, analysis['caption_style_events'], fps,
+                                        counts['width'], counts['height'], mapping)
             fills = _source_fills_from_ocr_python(root, reel, selected_rows, selections['groups'], fps)
             for row in selected_rows:
                 row['source_fill'] = fills[str(row['ordinal'])]
