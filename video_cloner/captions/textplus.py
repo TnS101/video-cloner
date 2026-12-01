@@ -2288,8 +2288,25 @@ def _recover_direct_phrase_text(cues, style_data, generic, fps, ownership):
         if any(c not in direct and c.get("timing_authority") != "transcript_fallback"
                and not (direct and is_subbox_alias(c)) for c in owners):
             continue
-        if not owners or set().union(*(refs(c) for c in owners)) != idset:
+        if not owners:
             continue
+        missing_refs = idset - set().union(*(refs(c) for c in owners))
+        # A persistent whole region may be read after an earlier word's
+        # speech interval has ended. The repeated exact OCR spelling and
+        # unique transcript segmentation already prove that word's text.
+        # Keep earlier display states; never use this to absorb a co-visible
+        # independent owner or to invent a new visual region.
+        lead_end = 0
+        if missing_refs:
+            if not direct or reason != "accepted" or any(
+                int(r["timeline_end_frame"]) > start for r in part
+                if str(r["subtitle_id"]) in missing_refs
+            ):
+                continue
+            lead_end = max((int(c["end_frame"]) for c in output
+                            if refs(c) & missing_refs), default=0)
+            if lead_end > start:
+                continue
         # Split the exact OCR character stream at known word boundaries. Do
         # not import transcript punctuation or split a hyphenated word.
         if any(not re.fullmatch(r"[\w’']+[^\w\s’']*", str(r["text"])) for r in part):
@@ -2309,7 +2326,7 @@ def _recover_direct_phrase_text(cues, style_data, generic, fps, ownership):
         # states use only their own observed interval, never speech duration.
         if direct:
             cue = direct[0]
-            start, end = int(cue["start_frame"]), int(cue["end_frame"])
+            start, end = max(int(cue["start_frame"]), lead_end), int(cue["end_frame"])
         else:
             # Rejected speech association is not rejected OCR. Require a
             # unique full phrase, all fallback owners, and valid placement.

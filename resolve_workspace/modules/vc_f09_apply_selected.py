@@ -680,9 +680,17 @@ def _measure_source_fills(root: Path, reel: str, rows: list[dict], groups: dict,
         for event in events:
             # Only the same observed event text in the current caption interval.
             # OCR spelling variation can be admitted, but partial-word fragments cannot.
+            observations = event.get('observations', [])
             if _norm(event.get('text') or '') != token:
-                continue
-            for obs in event.get('observations', []):
+                # The event label can be a transcript fragment even after a
+                # complete visual phrase was recovered by the compiler. Reuse
+                # its proven position identity and repeated direct OCR reads;
+                # never borrow color evidence from a merely similar phrase.
+                target = row.get('source_position_target') or {}
+                if not target.get('source_event_id') or target['source_event_id'] != event.get('event_id'):
+                    continue
+                observations = _direct_phrase_samples(event, row['text'], start, end)
+            for obs in observations:
                 t = float(obs['timestamp'])
                 observed = _norm(obs.get('text') or '')
                 if not token or not start <= t < end or SequenceMatcher(None, observed, token).ratio() < .72 or len(observed) < .75*len(token):

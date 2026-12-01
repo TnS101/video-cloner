@@ -984,6 +984,26 @@ def _smaller_bbox_coverage(left: List[int], right: List[int]) -> float:
     return float(intersection) / min(left_area, right_area)
 
 
+def _refinement_preserves_parent_text(
+    parent_text: str,
+    children: Sequence[Tuple[List[List[float]], str, float]],
+) -> bool:
+    # Compare visible characters, ignoring only whitespace introduced by splitting.
+    # Horizontal and vertical reading orders are checked separately so small
+    # baseline/rotation differences do not turn a valid split into text loss.
+    parent = "".join(parent_text.split())
+    if not parent:
+        return False
+    for axis in (0, 1):
+        ordered = sorted(children, key=lambda row: (
+            min(point[axis] for point in row[0]),
+            min(point[1 - axis] for point in row[0]),
+        ))
+        if "".join("".join(row[1].split()) for row in ordered) == parent:
+            return True
+    return False
+
+
 def refine_merged_ocr_regions(
     ocr: Any,
     frame: np.ndarray,
@@ -993,7 +1013,7 @@ def refine_merged_ocr_regions(
     duplicate_coverage: float = 0.8,
     include_provenance: bool = False,
 ) -> List[Tuple[Any, ...]]:
-    """Replace a parent only when crop re-OCR proves at least two child regions."""
+    """Split a parent only if the children preserve its text or all read more confidently."""
     frame_h, frame_w = frame.shape[:2]
     direct: List[Tuple[List[List[float]], str, float]] = []
     refined: List[Tuple[List[List[float]], str, float]] = []
@@ -1024,7 +1044,14 @@ def refine_merged_ocr_regions(
                 children.append((mapped, text, confidence))
         except Exception:
             children = []
-        if len(children) < 2:
+        # A crop detector may split one legible word/line into incomplete
+        # fragments. Do not discard stronger direct OCR just because two boxes
+        # were found. Keep the existing split for faithful text or stronger
+        # child evidence (including the existing low-confidence recovery path).
+        if len(children) < 2 or (
+            not _refinement_preserves_parent_text(parent_text, children)
+            and min(child[2] for child in children) <= parent_confidence
+        ):
             direct.append((parent_box, parent_text, parent_confidence))
         else:
             refined.extend(children)
