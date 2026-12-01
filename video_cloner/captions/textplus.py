@@ -1931,7 +1931,9 @@ def _reconcile_visual_lifecycle(
         if refs(cue) <= covered:
             removed.append(str(cue["id"]))
     kept = [c for c in cues if str(c["id"]) not in removed]
-    # Join repeated same-word states with a small OCR dropout, but only with
+    # Join repeated same-word states with a small OCR dropout, including case
+    # changes between partial and complete OCR reads. Keep the winning source
+    # text unchanged (casefold is only for identity comparison), but only with
     # shared references, corroborating source boxes, no cut, and no distinct
     # positively observed text occupying that region during the gap.
     visual = sorted((c for c in kept if c.get("timing_authority") == "visual_primary"),
@@ -1940,7 +1942,7 @@ def _reconcile_visual_lifecycle(
         if str(left["id"]) in removed or not mutable(left) or not refs(left):
             continue
         for right in visual[i+1:]:
-            if str(right["id"]) in removed or not mutable(right) or refs(left) != refs(right) or left["text"] != right["text"]:
+            if str(right["id"]) in removed or not mutable(right) or refs(left) != refs(right) or str(left["text"]).casefold() != str(right["text"]).casefold():
                 continue
             gap = int(right["start_frame"])-int(left["end_frame"])
             if not 0 <= gap <= 2*cadence or crosses_cut(int(left["end_frame"])-1,int(right["start_frame"])):
