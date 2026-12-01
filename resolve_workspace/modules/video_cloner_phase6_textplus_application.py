@@ -1340,6 +1340,15 @@ def _f09_after_successful_phase6(resolve: Any, root: Path, payload: Mapping[str,
                 "project_id": str(payload.get("expected_project") or ""),
             },
         }
+        # Publication already records the canonical compiler report identity.
+        # Reuse it for font samples; no second ownership classifier is needed.
+        publication = _read_json(contract["report"], "f09_publication_report")
+        compiler_identity = publication.get("source_compiler_report")
+        if compiler_identity:
+            compiler_path = _identity_file(root, compiler_identity, "f09_source_compiler_report")
+            compiler = _read_json(compiler_path, "f09_source_compiler_report")
+            if (compiler.get("caption_authority") or {}).get("execution"):
+                f09_command["payload"]["compiler_report_path"] = str(compiler_path)
         report = module.run(resolve, {"run_id": run_id, "command": f09_command})
         if not isinstance(report, dict):
             raise TypeError("f09_report_not_object")

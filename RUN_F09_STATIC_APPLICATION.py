@@ -56,7 +56,8 @@ def main():
     style_hash = module._sha(caption_style)
     if 'compiler_report' in paths:
         module._compiler_layout_authority(paths['compiler_report'], hashes['fcpxml_sha256'], style_hash, reel)
-    rows, counts = module.plan_titles(root, selection, paths['fcpxml'])
+    static_doc = module._json(paths['static'])
+    rows, counts = module.plan_titles(root, selection, paths['fcpxml'], static_doc=static_doc)
     if (selection.get('selection_provenance') != 'human_editor_selected_in_html'
             or selection.get('fcpxml_sha256') != hashes['fcpxml_sha256']
             or selection.get('caption_style_sha256') != style_hash
@@ -66,7 +67,7 @@ def main():
     approvals = selection['confirmed_style_groups']
     if set(approvals) != proposed or any(v not in groups for v in approvals.values()):
         raise SystemExit('HTML fallback assignments incomplete or stale. Export fresh selections.')
-    rows, counts = module.plan_titles(root, selection, paths['fcpxml'], approvals)
+    rows, counts = module.plan_titles(root, selection, paths['fcpxml'], approvals, static_doc)
     if counts['ready'] != counts['total']:
         raise SystemExit(f'Incomplete assignment: {counts}')
     print(f"\nReady: {counts['ready']}/{counts['total']}. Owner-confirmed fallback: {counts['owner_confirmed']}.")

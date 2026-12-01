@@ -66,9 +66,21 @@ def build_editor_review(root: Path, video_id: str, fcpxml: Path | None = None) -
         for rank, candidate in candidates.items():
             recipe = candidate['selected_recipe_px']
             label = f"#{rank} — {recipe['font_family']} / {recipe['font_face']}"
-            # Library files are not proof that the family/face is installed in Resolve.
+            source = candidate.get('font_source') or {}
+            metrics = candidate.get('measured') or {}
+            weight = source.get('weight_class')
+            if weight is not None:
+                label += f" · weight {weight}"
+            # Installed font-file location is evidence, not native glyph proof.
             font_path = str(recipe.get('font_file') or '').replace('\\', '/').lower()
-            note = ' · reference library file; Resolve availability unverified' if '/reference_library/' in font_path else ' · Resolve availability checked at application'
+            installed = source.get('installed_on_windows')
+            if installed is None:
+                note = ' · reference library file; Resolve availability unverified' if '/reference_library/' in font_path else ' · Resolve availability checked at application'
+            else:
+                note = ' · installed file; native availability unverified' if installed else ' · local library file; native availability unverified'
+            if 'group_visual_score' in metrics:
+                note += (f" · group glyph score {float(metrics['group_visual_score']):.3f}"
+                         f" · {metrics.get('group_samples_scored', 0)}/{metrics.get('group_samples_total', 0)} samples")
             choices.append(f'<label class="option"><input type="radio" name="{esc(gid)}" value="{rank}" required> {esc(label + note)}</label>')
             backup_choices.append(f'<option value="{rank}">{esc(label)}</option>')
         choices.append(f'<label class="option"><input type="radio" name="{esc(gid)}" value="none" required> No suitable match (do not apply)</label>')
@@ -76,14 +88,23 @@ def build_editor_review(root: Path, video_id: str, fcpxml: Path | None = None) -
                  + base64.b64encode(comparison.read_bytes()).decode('ascii') + '">') if image_ok else '<p class="notice">Visual proof missing — no candidate can be accepted.</p>'
         source = esc(str(profile.get('source_text') or ''))
         note = '<p class="notice">Fewer than three rendered candidates. No invented alternatives.</p>' if len(candidates) < 3 else ''
-        sections.append(f'<section id="group-{esc(gid)}"><h2>{esc(gid)} · {source}</h2><p>{len(candidates)}/3 rendered candidates · source frame {esc(str(profile.get("source_frame", "?")))}</p>{note}<div class="comparison">{image}</div><p>Source is the first panel; previews below it follow the candidate order.</p><div class="choices">{"".join(choices)}</div><p><label>Optional backup font (same visual Top 3): <select name="backup:{esc(gid)}">{"".join(backup_choices)}</select></label></p></section>')
+        evidence = []
+        for item in profile.get('group_samples') or []:
+            path = Path(str(item.get('image') or ''))
+            if not path.is_absolute():
+                path = root / path
+            if path.is_file() and path.suffix.lower() == '.png' and path.resolve().is_relative_to(proof_root):
+                image_data = base64.b64encode(path.read_bytes()).decode('ascii')
+                evidence.append(f'<figure><img alt="Actual OCR source crop" src="data:image/png;base64,{image_data}" loading="lazy"><figcaption>{esc(str(item.get("text", "")))} · frame {esc(str(item.get("source_frame", "?")))}</figcaption></figure>')
+        evidence_html = ('<h3>Actual source samples used for this group</h3><div class="group-samples">' + ''.join(evidence) + '</div><p>Different-looking source crops indicate a potentially mixed style group; a group score is not proof of an exact font.</p>') if evidence else ''
+        sections.append(f'<section id="group-{esc(gid)}"><h2>{esc(gid)} · {source}</h2><p>{len(candidates)}/3 rendered candidates · source frame {esc(str(profile.get("source_frame", "?")))}</p>{note}{evidence_html}<div class="comparison">{image}</div><p>Source is the first panel; previews below it follow the candidate order. Gray margins, when present, are comparison padding, not source pixels.</p><div class="choices">{"".join(choices)}</div><p><label>Optional backup font (same visual Top 3): <select name="backup:{esc(gid)}">{"".join(backup_choices)}</select></label></p></section>')
     # Reuse the production title matcher. It depends on group identity and
     # candidate/none, not on the selected rank. These are proposals, not choices.
     spec = importlib.util.spec_from_file_location('f09_review_apply', Path(__file__).with_name('vc_f09_apply_selected.py'))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     provisional = {'reel_id': video_id, 'groups': {gid: {'static': {'decision': 'candidate'}} for gid in groups}}
-    rows, counts_mapping = module.plan_titles(root, provisional, fcpxml)
+    rows, counts_mapping = module.plan_titles(root, provisional, fcpxml, static_doc=static)
     uncertain = {}
     for row in rows:
         if row.get('proposed_style_id'):
@@ -117,7 +138,7 @@ def build_editor_review(root: Path, video_id: str, fcpxml: Path | None = None) -
     out = base / 'review' / 'f09_editor_review' / 'index.html'
     out.parent.mkdir(parents=True, exist_ok=True)
     document = '''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>F09 Static Editor Review</title>
-<style>body{font:16px system-ui,sans-serif;background:#15171b;color:#e8eaed;margin:0}main{max-width:1020px;margin:auto;padding:24px}h1{margin-bottom:6px}h2{font-size:20px;margin-top:0}section{background:#20232a;border:1px solid #444a55;border-radius:12px;padding:20px;margin:20px 0}p{line-height:1.5;color:#c6cad2}.notice{color:#ffd08a}.comparison{overflow:auto}img{display:block;max-width:100%;height:auto;border-radius:5px}.choices{display:grid;gap:8px}.option{padding:12px;border:1px solid #565d69;border-radius:8px;cursor:pointer}.option:has(input:checked){background:#2c4358;border-color:#8ac1ff}button{font:inherit;font-weight:600;padding:13px 20px;border:0;border-radius:8px;background:#b8d8ff;color:#101925;cursor:pointer}select{max-width:100%;font:inherit;background:#262c35;color:#e8eaed;border:1px solid #565d69;border-radius:6px;padding:8px}button:disabled{opacity:.45;cursor:not-allowed}.footer{position:sticky;bottom:0;background:#15171bf5;border-top:1px solid #444a55;padding:12px 0}#status{margin-left:12px}</style></head><body><main>
+<style>body{font:16px system-ui,sans-serif;background:#15171b;color:#e8eaed;margin:0}main{max-width:1020px;margin:auto;padding:24px}h1{margin-bottom:6px}h2{font-size:20px;margin-top:0}section{background:#20232a;border:1px solid #444a55;border-radius:12px;padding:20px;margin:20px 0}p{line-height:1.5;color:#c6cad2}.notice{color:#ffd08a}.comparison{overflow:auto}img{display:block;max-width:100%;height:auto;border-radius:5px}.group-samples{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}.group-samples figure{margin:0;background:#17191e;border-radius:6px;padding:8px}.group-samples img{width:100%;height:90px;object-fit:contain}.group-samples figcaption{font-size:12px;margin-top:6px;color:#c6cad2}.choices{display:grid;gap:8px}.option{padding:12px;border:1px solid #565d69;border-radius:8px;cursor:pointer}.option:has(input:checked){background:#2c4358;border-color:#8ac1ff}button{font:inherit;font-weight:600;padding:13px 20px;border:0;border-radius:8px;background:#b8d8ff;color:#101925;cursor:pointer}select{max-width:100%;font:inherit;background:#262c35;color:#e8eaed;border:1px solid #565d69;border-radius:6px;padding:8px}button:disabled{opacity:.45;cursor:not-allowed}.footer{position:sticky;bottom:0;background:#15171bf5;border-top:1px solid #444a55;padding:12px 0}#status{margin-left:12px}</style></head><body><main>
 <h1>F09 · Static editor review</h1><p>Reel: __REEL__ · Select one visually suitable candidate per group. These are existing F09 previews, not native Resolve renders. Animation is deferred. If Resolve cannot render a selected family/face, the approved backup, then other selected groups are tried with native glyph measurement. If none works, Arial Regular is tried as an explicitly reported emergency font.</p>
 <form id="review">__SECTIONS__<div class="footer"><button id="save" type="submit" disabled>Download editor selections</button><span id="status" role="status"></span></div></form></main>
 <script id="input-data" type="application/json">__DATA__</script><script>

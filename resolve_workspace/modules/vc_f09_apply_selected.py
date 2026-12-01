@@ -202,11 +202,27 @@ def _direct_phrase_samples(event: dict, text: str, start: float, end: float) -> 
     return [o for o in matches if start <= float(o['timestamp']) < end]
 
 
-def plan_titles(root: Path, selections: dict, fcpxml: Path, approvals: dict | None = None) -> tuple[list[dict], dict]:
+def _review_style_events(style: dict, static_doc: dict | None, style_path: Path, fcpxml: Path) -> list[dict]:
+    """Use exactly the grouping reviewed in the static Top 3 report."""
+    events = style['caption_style_events']
+    grouping = (static_doc or {}).get('f09_style_grouping') or {}
+    if not grouping:
+        return events
+    if (grouping.get('caption_style_sha256') != _sha(style_path)
+            or grouping.get('fcpxml_sha256') != _sha(fcpxml)):
+        raise ValueError('F09 style grouping inputs changed; regenerate Top 3')
+    assignments = grouping['event_to_group']
+    return [{**event, 'style_profile_id': assignments.get(event.get('event_id'))}
+            for event in events]
+
+
+def plan_titles(root: Path, selections: dict, fcpxml: Path, approvals: dict | None = None,
+                static_doc: dict | None = None) -> tuple[list[dict], dict]:
     """Preserve exact matches; propose uncertain groups for explicit owner choice."""
     reel = selections["reel_id"]
-    style = _json(root / "data" / reel / "analysis" / f"{reel}_caption_style.json")
-    events = style["caption_style_events"]
+    style_path = root / "data" / reel / "analysis" / f"{reel}_caption_style.json"
+    style = _json(style_path)
+    events = _review_style_events(style, static_doc, style_path, fcpxml)
     tree = ET.parse(fcpxml).getroot()
     format_rows = tree.findall("./resources/format")
     titles = tree.findall("./library/event/project/sequence/spine/title")
@@ -298,6 +314,16 @@ def plan_titles(root: Path, selections: dict, fcpxml: Path, approvals: dict | No
             event.get('stroke', {}).get('enabled') is True
             and float(event.get('stroke', {}).get('width_px_estimate') or 0) > 0
             for event in observed)
+    if (static_doc or {}).get('f09_style_grouping'):
+        # Font review groups do not own source geometry. Retain the previous
+        # source-event association (including its explicit fallback proposal)
+        # independently of the editor's newly selected font group.
+        original_groups = {p['style_id']: {'static': {'decision': 'candidate'}}
+                           for p in (style.get('caption_style_profiles') or style.get('style_profiles') or [])}
+        original_rows, _ = plan_titles(root, {'reel_id': reel, 'groups': original_groups}, fcpxml)
+        for row, original in zip(rows, original_rows):
+            row['source_geometry_style_id'] = original['style_id'] or original.get('proposed_style_id')
+            row['source_outline_detected'] = original['source_outline_detected']
     applied = sum(bool(row['style_id']) for row in rows)
     return rows, {"total": len(rows), "matched": reason["matched"],
                   "owner_confirmed": applied - reason['matched'], "ready": applied,
@@ -357,7 +383,7 @@ def _attach_source_size_targets(rows: list[dict], events: list[dict], fps: float
         end = start + row['duration'] / fps
         candidates = []
         for event in events:
-            if event.get('style_profile_id') != row['style_id'] or _norm(event.get('text') or '') != _norm(row['text']):
+            if event.get('style_profile_id') != row.get('source_geometry_style_id', row['style_id']) or _norm(event.get('text') or '') != _norm(row['text']):
                 continue
             for obs in event.get('observations', []):
                 if (obs.get('text') or '').strip() != row['text'].strip():
@@ -375,7 +401,7 @@ def _attach_source_size_targets(rows: list[dict], events: list[dict], fps: float
             # Whole-phrase OCR recovery does not change the coordinate map.
             # Require a unique source region before borrowing its full bbox.
             phrase_events = [(e, _direct_phrase_samples(e, row['text'], start, end))
-                             for e in events if e.get('style_profile_id') == row['style_id']]
+                             for e in events if e.get('style_profile_id') == row.get('source_geometry_style_id', row['style_id'])]
             phrase_events = [(e, obs) for e, obs in phrase_events if obs]
             if len(phrase_events) > 1:
                 # Across a cut the same persistent title can have two OCR
@@ -1237,7 +1263,8 @@ def run(resolve: Any, context: dict) -> dict:
             profiles = _json(paths['static']).get('visual_proofs_by_profile') or {}
             native_font_options = {gid: _font_options(gid, selections['groups'], profiles)
                                    for gid in selections['groups']}
-        rows, counts = plan_titles(root, selections, paths['fcpxml'], payload.get('confirmed_style_groups'))
+        static_doc = _json(paths['static'])
+        rows, counts = plan_titles(root, selections, paths['fcpxml'], payload.get('confirmed_style_groups'), static_doc)
         result['mapping'] = counts
         if counts['ready'] < 1 or (static_only and counts['ready'] != counts['total']):
             raise ValueError(f'caption_mapping_requires_owner_confirmation:{counts}')

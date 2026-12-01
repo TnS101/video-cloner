@@ -56,6 +56,9 @@ def run(resolve: Any, context: dict[str, Any]) -> dict[str, Any]:
     # Keep the existing canonical font_candidates and Editing DNA untouched.
     output = analysis.context.analysis_dir / f"{video_id}_f09_bridge_top3.json"
     argv[argv.index("--output") + 1] = str(output)
+    if payload.get("compiler_report_path"):
+        argv.extend(("--compiler-report", str(payload["compiler_report_path"]),
+                     "--review-fcpxml", str(payload["fcpxml_path"])))
     result = subprocess.run(argv, cwd=str(root), capture_output=True, text=True)
     if result.returncode != 0:
         return {"ok": False, "error": "f09_detector_failed", "detail": result.stderr[-1500:]}
