@@ -1950,9 +1950,18 @@ def _reconcile_visual_lifecycle(
             if not a or not b or not same_region(a[-1][2],b[0][2]) or not any(
                     _source_word_agreement(str(left["text"]),r[1]) >= 0.8 for r in reads(left)+reads(right)):
                 continue
+            # A neighbouring line can overlap the OCR rectangle of a large
+            # word without replacing it. If that same line is co-observed at
+            # both ends of the dropout, separately from the later word box,
+            # it is a persistent sibling, not an exclusive replacement.
+            def replaces_region(other):
+                samples = positive(other)
+                if (any(r[0] == a[-1][0] for r in samples)
+                        and any(r[0] == b[0][0] and not same_region(b[0][2], r[2]) for r in samples)):
+                    return False
+                return any(a[-1][0] < r[0] < b[0][0] and same_region(a[-1][2],r[2]) for r in samples)
             if b[0][0]-a[-1][0] > 3*cadence or any(
-                normalize(other["text"]) != normalize(left["text"]) and any(
-                    a[-1][0] < r[0] < b[0][0] and same_region(a[-1][2],r[2]) for r in positive(other))
+                normalize(other["text"]) != normalize(left["text"]) and replaces_region(other)
                 for other in visual if other is not left and other is not right):
                 continue
             # Retain the strongest region as the style/geometry owner, not

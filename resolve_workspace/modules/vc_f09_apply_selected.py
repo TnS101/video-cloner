@@ -480,8 +480,9 @@ def _attach_coupled_layout_targets(rows: list[dict], authority: dict, events: li
                                    fps: float, mapping: dict) -> dict:
     """Use one observed composition pose, rather than independently sampled word poses.
 
-    Keep distinct titles, styles, timing and lanes. A static title can consume one
-    pose only; a competing state cannot overwrite the pose of a persistent member.
+    Keep distinct titles, styles, timing and lanes. A persistent member keeps its
+    first static pose, but a compatible later state may place new members relative
+    to that already established pose.
     Partial prefix boxes may supply a left edge and visible-bottom proxy, never size.
     """
     layouts = authority.get('coupled_layouts') or []
@@ -519,7 +520,8 @@ def _attach_coupled_layout_targets(rows: list[dict], authority: dict, events: li
                     'group_bbox_source_px': group['group_bbox_source_px'],
                     'members': [], 'z_order': group['z_order'], 'shared_motion': group['shared_motion']}
         result['states'].append(decision)
-        if claimed & ids:
+        shared = claimed & ids
+        if ids <= claimed:
             decision['status'] = 'alternate_state_of_persistent_member'
             continue
         if (group['coordinate_space'] != 'source_frame_top_left'
@@ -592,7 +594,57 @@ def _attach_coupled_layout_targets(rows: list[dict], authority: dict, events: li
         if len(full_planned_ids) < 2:
             decision['status'] = 'insufficient_complete_member_geometry'
             continue
-        decision['status'] = 'selected_static_pose'
+        # Do not throw away new members just because an earlier/later pose
+        # contains a persistent title. Reuse its measured target as the static
+        # anchor, but only when the observed pose is compatible (small drift,
+        # comparable glyph extent, and agreement between all full anchors).
+        if shared:
+            anchors = []
+            for m,row,target,kind in plans:
+                if m['id'] not in shared or kind != 'full_bbox':
+                    continue
+                prior = row.get('source_position_target') or {}
+                if not prior.get('composition_pattern_id'):
+                    anchors = []
+                    break
+                a,b,c,d = prior['bbox_xyxy_px']; x,y,z,w = target['bbox_xyxy_px']
+                extent = min(d-b,w-y)
+                dx,dy = (a+c-x-z)/2, (b+d-y-w)/2
+                if prior.get('position_anchor_mode') == 'center_x_visible_bottom_y':
+                    dy = d-w
+                if (extent <= 0 or hypot(dx,dy) > .5*extent
+                        or abs(log((c-a)/(z-x))) > .15
+                        or abs(log((d-b)/(w-y))) > .15):
+                    anchors = []
+                    break
+                anchors.append((dx,dy,extent))
+            if not anchors:
+                decision['status'] = 'incompatible_persistent_anchor'
+                continue
+            dx,dy = median(a[0] for a in anchors), median(a[1] for a in anchors)
+            if any(hypot(a-dx,b-dy) > .15*h for a,b,h in anchors):
+                decision['status'] = 'incompatible_persistent_anchor'
+                continue
+            # Complete new members only; partial reads cannot establish a new
+            # pose from an alternate state without their own full geometry.
+            plans = [p for p in plans if p[0]['id'] not in shared and p[3] == 'full_bbox']
+            if not plans:
+                decision['status'] = 'alternate_state_no_new_complete_member'
+                continue
+            for _,_,target,_ in plans:
+                x,y,z,w = target['bbox_xyxy_px']
+                target.update(bbox_xyxy_px=[x+dx,y+dy,z+dx,w+dy],
+                              basis='same_frame_relative_to_persistent_anchor',
+                              persistent_anchor_offset_px=[dx,dy])
+            if any(not (0 <= t['bbox_xyxy_px'][0] < t['bbox_xyxy_px'][2] <= sw*sx
+                        and 0 <= t['bbox_xyxy_px'][1] < t['bbox_xyxy_px'][3] <= sh*sy)
+                   for _,_,t,_ in plans):
+                decision['status'] = 'persistent_anchor_target_outside_frame'
+                continue
+            decision['persistent_anchor_ids'] = sorted(shared)
+            decision['status'] = 'selected_compatible_persistent_state'
+        else:
+            decision['status'] = 'selected_static_pose'
         planned_ids = {m['id'] for m,_,_,_ in plans}
         baseline_ids = set()
         for rel in group['spatial_relationships']:
@@ -600,10 +652,12 @@ def _attach_coupled_layout_targets(rows: list[dict], authority: dict, events: li
             if (rel['relationship_type'] == 'SAME_BASELINE'
                     and rel['consistency'] == 'STATIC_RELATIONSHIP'
                     and rel['supporting_frame_count'] >= 2
-                    and pair <= planned_ids
+                    and pair <= (planned_ids | shared)
                     and any(pair <= set(line) for line in group['reading_order_rows'])):
-                baseline_ids.update(pair)
-        claimed.update(ids)
+                if all((by_id[i].get('source_position_target') or {}).get('position_anchor_mode') == 'center_x_visible_bottom_y'
+                       for i in pair & shared):
+                    baseline_ids.update(pair & planned_ids)
+        claimed.update(planned_ids)
         for member,row,target,kind in plans:
             prior = row.get('source_position_target')
             if kind == 'full_bbox':
@@ -1007,11 +1061,61 @@ def _fit_static_position(text: Any, comp: Any, row: dict, center: list[float],
         # A pure translation must not resize text or increase position error.
         # Allow raster rounding at the native bounds, not arbitrary offsets.
         if after_error >= error or abs((ar-al)-(r-l)) > 2 or abs((at-ab)-(t-b)) > 2:
+            if target.get('composition_pattern_id'):
+                result['rejected_translation'] = {'center': proposed, 'bounds_lbrt': [al,ab,ar,at],
+                                                  'error_px': after_error}
             raise ValueError('native_translation_did_not_preserve_geometry_or_improve_position')
     except Exception as exc:
-        # Restore the accepted anchor if the new native position cannot be verified.
+        # Restore the seed before trying a bounded, measured translation in
+        # two smaller steps for a composition member. Do not relax the native
+        # extent check or turn an unverified legacy placement into a pass.
         style_writer(text, {'Center': list(center)})
         result['reason'] = f'position_correction_reverted:{type(exc).__name__}:{exc}'
+        if not target.get('composition_pattern_id'):
+            return result
+        best = list(center)
+        best_error = error
+        best_bounds = (l,b,r,t)
+        attempts = []
+        for fraction in (.5, 1.):
+            bl,bb,br,bt = best_bounds
+            bx,by = (bl if partial else (bl+br)/2), (bb if bottom_aligned else (bb+bt)/2)
+            candidate = [best[0]+fraction*(tx-bx)/width, best[1]+fraction*(ty-by)/height]
+            if not all(0 <= v <= 1 for v in candidate):
+                break
+            try:
+                style_writer(text, {'Center': candidate})
+                bounds = _native_text_rect(text, frame, width, height)
+                cl,cb,cr,ct = bounds
+                measured = hypot(tx-(cl if partial else (cl+cr)/2), ty-(cb if bottom_aligned else (cb+ct)/2))
+                attempts.append({'center': candidate, 'bounds_lbrt': list(bounds), 'error_px': measured})
+                if measured < best_error and abs((cr-cl)-(r-l)) <= 2 and abs((ct-cb)-(t-b)) <= 2:
+                    best,best_error,best_bounds = candidate,measured,bounds
+                else:
+                    style_writer(text, {'Center': best})
+            except Exception as retry_exc:
+                attempts.append({'error': f'{type(retry_exc).__name__}:{retry_exc}'})
+                style_writer(text, {'Center': best})
+        result['composition_translation_retry'] = attempts
+        if best_error >= error:
+            return result
+        try:
+            al,ab,ar,at = _native_text_rect(text, frame, width, height)
+            after_error = hypot(tx-(al if partial else (al+ar)/2), ty-(ab if bottom_aligned else (ab+at)/2))
+            if after_error >= error or abs((ar-al)-(r-l)) > 2 or abs((at-ab)-(t-b)) > 2:
+                raise ValueError('retry_geometry_not_verified')
+        except Exception as retry_exc:
+            style_writer(text, {'Center': list(center)})
+            result['reason'] = f'composition_retry_reverted:{type(retry_exc).__name__}:{retry_exc}'
+            return result
+        proposed = best
+        result.pop('reason', None)
+    # A partial improvement is useful, but a residual cannot be reported as
+    # a verified composition target, whether the first write or retry helped.
+    if target.get('composition_pattern_id') and after_error > 1:
+        result.update(final_center=proposed, native_after_lbrt=[al,ab,ar,at],
+                      error_after_px=after_error, basis='native_dod_composition_partial_translation',
+                      reason='composition_target_residual_unresolved')
         return result
     result.update(basis=success_basis or 'native_dod_translated_to_source_ocr_center', final_center=proposed,
                   native_after_lbrt=[al,ab,ar,at], error_after_px=after_error)
@@ -1416,6 +1520,11 @@ def run(resolve: Any, context: dict) -> dict:
                     member['position_basis'] = fitted['position_fit']['basis']
                     member['position_error_after_px'] = fitted['position_fit'].get('error_after_px')
                     member['size_basis'] = fitted['size_fit']['basis']
+                    if member['mode'] in ('full_bbox', 'partial_left_bottom'):
+                        error = member['position_error_after_px']
+                        member['position_verified'] = error is not None and error <= 1
+                        if not member['position_verified']:
+                            member['position_failure_reason'] = fitted['position_fit'].get('reason')
             result['font_fit_counts'] = dict(Counter(a['font_fit']['basis'] for a in applied))
             result['color_fits'] = [{'ordinal': a['ordinal'], 'text': a['text'], 'style_id': a['style_id'],
                                      'applied_fill_rgb': a['applied_fill_rgb'], **a['source_fill']} for a in applied]
