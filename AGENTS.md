@@ -111,3 +111,13 @@ Keep the result short:
 - one real blocker only if progress is genuinely impossible.
 
 No process report. No ceremony.
+
+## Browser ChatGPT execution and minimal user interaction
+
+All implementation work is performed in the browser ChatGPT project. Do not delegate to Codex or another local AI agent. The existing deterministic Python/PowerShell/Resolve Bridge remains the execution mechanism; it is not an AI agent.
+
+- When more local context is needed, provide an exact copy/paste Windows PowerShell 5.1 command that collects the necessary current files and produces one ZIP with its path printed. Do not ask the owner to manually locate files, copy snippets, or collect routine screenshots. Collect the exact run identity from its command/log, not the newest directory by date. Request only relevant files and avoid credentials, cookies and unrelated local data.
+- Deliver code changes as downloadable ZIP patches with exact installation, execution and result-collection commands. Combine commands into one copy/paste block when practical. Preserve existing local work; if the expected source differs, stop and collect the actual source rather than overwriting it. Reuse valid analysis/selection artifacts whenever their identity remains valid.
+- For Git operations, provide exact scoped PowerShell commands (including status/diff and commit/push only when authorized). Do not stage unrelated changes or assume the local branch matches the remote branch.
+- Preserve the two-step production interaction: one PowerShell start (including the existing human Top 3 HTML selection), followed by one Resolve `VC_Run_Agent_Task` execution. Do not require additional commands or manual editor actions that the deterministic pipeline can perform. The dedicated UI is future work.
+- For visual acceptance, prefer the automatic MP4 proof from the exact successful derivative timeline plus the matching source video and existing run reports, collected by one PowerShell command. Follow DESIGN_DECISIONS.md §11. Manual screenshots or manual render are temporary fallbacks only when automatic export is unavailable. The owner still decides ACCEPT / FIX / DEFER.

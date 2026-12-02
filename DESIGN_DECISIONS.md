@@ -168,3 +168,12 @@ Temporal Layer Authority и per-caption Fusion mask integration са импле�
 ### 10.4. Граница на текущата static работа
 
 Следващият предложен фокус е свеж Tier 2 Reel със сравнима композиционна сложност, същия production код, без Reel-specific поправки, и финална static проверка по §9.7. Това не е разрешение за автоматично започване на теста и не удостоверява Final Static ACCEPT. Не започваме animations преди изрично owner Final Static ACCEPT.
+
+---
+
+## 11. Автоматичен visual proof и минимална потребителска намеса — 02.12.2026 (owner ACCEPT)
+
+- В края на успешно съществуващо Phase6 → F09 Bridge изпълнение добавяме автоматичен MP4 (H.264) proof export на точния финален derivative timeline чрез наличния Resolve Scripting API. Не изискваме второ Bridge стартиране, ръчен Deliver export или AI agent, управляващ GUI. Използваме действителната timeline resolution и fps, без неявно преобразуване към project defaults. Идентичността на timeline/run и реалните render параметри/резултат се записват в съществуващия run report. Export failure се обозначава отделно от успешното application; не обявяваме визуален ACCEPT без реален proof.
+- С една PowerShell команда се събират matching source video, proof MP4 и съответните existing JSON/log artifacts в един ZIP. При нужда ChatGPT извлича синхронизирани сравнителни кадри от видеата и оценява geometry, composition, hierarchy, style и timing. Не изискваме ръчно събиране на screenshots по подразбиране. Не изграждаме отделен QA framework или нова инфраструктура.
+- Работният интерфейс до създаването на mini web app остава: една PowerShell команда → съществуващият човешки Top 3 HTML избор → един `VC_Run_Agent_Task` → автоматичен proof; отделна copy/paste команда за ZIP result collection. За необходим локален контекст, ZIP patches и Git действия ChatGPT предоставя конкретни Windows PowerShell 5.1 команди, без потребителят да търси файлове ръчно. Оперативните правила са в AGENTS.md.
+- Това е одобрено продуктово решение, не твърдение за вече имплементиран или валидиран автоматичен export. Не променя текущата Win Condition, не отменя човешкото визуално приемане и не разрешава автоматично започване на animations или друга задача.
