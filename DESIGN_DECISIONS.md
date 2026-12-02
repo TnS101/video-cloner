@@ -54,7 +54,7 @@ F09 предлага до три реални кандидата за всяка
 
 ### Покритие и несигурни надписи
 
-- Всеки editable caption трябва да получи подходящ F09 стил. За текущия Reel целта е 124/124, а не само 101/124.
+- Всеки editable caption трябва да получи подходящ F09 стил. Целта е покритие на всички коректно установени editable captions; историческите 124/101 са checkpoint counts, не фиксиран критерий (виж §9).
 - При несигурно съпоставяне системата предлага най-близкия наличен стил, а собственикът потвърждава избора за несигурните групи. Не представяме предположение като доказано съвпадение.
 - Ако няма достатъчно данни за конкретно свойство, запазваме `unknown`. За визуалното приложение използваме най-близкия работещ заместител, когато е необходимо, без да го представяме като измерена source стойност. Не измисляме липсващи анализирани параметри.
 - Запазваме оригиналните source pixels, cuts, audio, transitions и останалия приет skeleton. Редактируемите надписи се поставят върху оригиналното съдържание, дори ако текстът вече е вграден в картината и се получава припокриване. Това само по себе си не е дефект на F09. **Няма baked-text removal.** Не допускаме дублирани активни editable owners за един и същ надпис.
@@ -117,3 +117,23 @@ Smart Template съхранява всички налични анализира
 ---
 
 **Основание:** 34 отговора от MVP въпросника и последващите три решения (1.А, 2.Б, 3.А); `AGENTS.md`; `VIDEO_CLONER_F09_HANDOFF_2026-11-28.md`; `VIDEO_CLONER_F09_UPDATED_CHECKLIST_2026-11-28.md`; `VIDEO_CLONER_TODO.txt`. Последните изрични решения имат предимство пред историческите статуси. Документът не удостоверява нови технически тестове.
+
+---
+
+## 9. Уточнен продуктов договор — 02.12.2026 (owner ACCEPT)
+
+Седем изрично потвърдени решения от собственика след реалните cross-Reel static тестове. Това е уточнение на §§1–8, а не нова архитектура или разширение на MVP. При противоречие важи настоящият раздел; техническите статуси и текущата задача са в `VIDEO_CLONER_TODO.txt`.
+
+1. **Win Condition:** правилно editor-neutral Editing DNA + убедителна практическа реконструкция в Resolve. Smart Template е крайният продукт; Resolve proof остава задължителен. Не оптимизираме за 1:1 пиксели, ако това не подобрява извлечения editing pattern.
+2. **Несигурна оклузия:** съхранява се като optional pattern с ниска confidence и наличните evidence/provenance, без принудително mask application. Не се превръща в доказан layer order или default. При надеждно доказана оклузия запазваме pattern и използваме съществуващия mask механизъм при точен owner, геометрия и времево съответствие. Реална маска на изходното видео не е универсално преизползваем asset за нов материал. Unknown не означава front или behind със сигурност; практическото приложение може да остави надписа немаскиран и да отбележи fallback. Няма глобална забрана за overlap, stacking или foreground crossings.
+3. **Smart Template composition:** относителни отношения, semantic роли, anchors, alignment, пропорции, layering и temporal relationships, адаптируеми към новото съдържание. Запазваме и измерените source параметри/примери, а не ги заместваме само с абстрактни labels. Физически Resolve lane не е доказателство за semantic z-order. Умишлените едновременни/повторени надписи се запазват.
+4. **Повтаряемост:** повтаряемите patterns стават defaults при достатъчно доказателства; единичните остават optional. Честота и confidence са различни свойства; честото несигурно наблюдение не е автоматично доказан pattern. Не въвеждаме произволни фиксирани frequency/confidence thresholds или нова система само заради този договор.
+5. **Animation DNA:** извличаме animation type, timing, характер (посока, форма, easing когато е измеримо) и отношения между елементите; запазваме надеждно измерените параметри/curves и provenance. Partial reveal, fade, blink, slide, scale и частична оклузия не са автоматично нови visual identities. Реални Top 3 presets и човешки избор остават; не наричаме fallback измерена source animation. Не започваме animations преди owner Static ACCEPT.
+6. **Auto Editor при несигурност (бъдещ проект):** избира най-подходящия надежден fallback; пита само при съществена несигурност. Това е договор за съвместимост на DNA, не разрешение да реализираме Auto Editor в Video Cloner. Сега запазваме evidence, uncertainty, source observations и editor selections, за да не загубим тази възможност при SAVE/LOAD.
+7. **Static ACCEPT:** надеждни основни patterns (Tier 1 и Tier 2), доказано реално editable application и документирани edge cases. Изискват се combined cross-Reel проверки, свеж умерено сложен Tier 2 Reel, представителна визуална проверка и един пълен render на финалния static кандидат, плюс owner ACCEPT. Броят captions зависи от коригирания визуален вход; исторически 124/118/109/108/107 не са фиксирани цели. Tier 3 stress Reel е regression probe, не pixel-perfect release gate. Изолирана несигурна оклузия не блокира static milestone сама по себе си, ако е явно маркирана, не поражда неправилно принудително application и не поврежда основния pattern. Систематични пропуски, грешни композиционни отношения, неправилни editable owners или misleading DNA остават FIX.
+
+### Последствие за текущата задача 1.9
+
+Temporal Layer Authority и per-caption Fusion mask integration са имплементирани; native connection е доказана, но не и положителен визуално правилен mask render. Transition false-positive guardrail е ACCEPT. Automatic Occlusion Classification и occlusion-aware persistence (`know`, `already`) се отлагат като ограничение на текущия подход. Не изискваме още диагностични цикли само за тях. Прилага се консервативна, evidence-based политика; не обявяваме тази политика за нова внедрена/валидирана DNA schema. Проверяваме actual export/fallback semantics при задачата за Editing DNA, а при 1.9 — само ако има доказан дефект, който компрометира основните patterns или real output.
+
+Следващ предложен фокус: Remaining Composition Fallbacks (част от 1.9), после cross-Reel generalization и owner Final Static ACCEPT. Не е автоматична execution queue. Никакъв нов generic guardrail framework, segmentation engine, глобални collision rules или Auto Editor код. Правилата за изолирани поправки, детерминизъм, reuse и owner sequencing остават в сила.
