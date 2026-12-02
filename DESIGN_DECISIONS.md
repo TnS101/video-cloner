@@ -108,7 +108,7 @@ Smart Template съхранява всички налични анализира
 
 ## 8. Срок и граници
 
-Целта е MVP до **06.12.2026**. Ако срокът и задължителният обхват влязат в конфликт, не премахваме изисквания без решение на собственика. Срокът е цел, а не гаранция за технически успех.
+Ориентировъчната цел е MVP до **06.12.2026**, но срокът не е абсолютен deadline. Приоритет е възможно най-бързият доказан продуктов напредък без компромис с основната Win Condition. Ако срокът и задължителният обхват влязат в конфликт, не премахваме изисквания без решение на собственика.
 
 Извън текущия MVP: красив/сложен интерфейс, автоматично редактиране на ново съдържание, frame-perfect копиране на оригиналните анимации. След MVP остава задължителният stress test, code-smell cleanup и оптимизация за слаби компютри и машини без GPU.
 
@@ -136,7 +136,7 @@ Smart Template съхранява всички налични анализира
 
 Temporal Layer Authority и per-caption Fusion mask integration са имплементирани; native connection е доказана, но не и положителен визуално правилен mask render. Transition false-positive guardrail е ACCEPT. Automatic Occlusion Classification и occlusion-aware persistence (`know`, `already`) се отлагат като ограничение на текущия подход. Не изискваме още диагностични цикли само за тях. Прилага се консервативна, evidence-based политика; не обявяваме тази политика за нова внедрена/валидирана DNA schema. Проверяваме actual export/fallback semantics при задачата за Editing DNA, а при 1.9 — само ако има доказан дефект, който компрометира основните patterns или real output.
 
-Следващ предложен фокус: Remaining Composition Fallbacks (част от 1.9), после cross-Reel generalization и owner Final Static ACCEPT. Не е автоматична execution queue. Никакъв нов generic guardrail framework, segmentation engine, глобални collision rules или Auto Editor код. Правилата за изолирани поправки, детерминизъм, reuse и owner sequencing остават в сила.
+Исторически предложен фокус: Remaining Composition Fallbacks (част от 1.9), после cross-Reel generalization и owner Final Static ACCEPT. Актуалният статус и ред са в §12 и TODO. Не е автоматична execution queue. Никакъв нов generic guardrail framework, segmentation engine, глобални collision rules или Auto Editor код. Правилата за изолирани поправки, детерминизъм, reuse и owner sequencing остават в сила.
 
 
 ---
@@ -167,7 +167,7 @@ Temporal Layer Authority и per-caption Fusion mask integration са импле�
 
 ### 10.4. Граница на текущата static работа
 
-Следващият предложен фокус е свеж Tier 2 Reel със сравнима композиционна сложност, същия production код, без Reel-specific поправки, и финална static проверка по §9.7. Това не е разрешение за автоматично започване на теста и не удостоверява Final Static ACCEPT. Не започваме animations преди изрично owner Final Static ACCEPT.
+Историческият предложен фокус е свеж Tier 2 Reel със сравнима композиционна сложност, същия production код, без Reel-specific поправки, и финална static проверка по §9.7. Свежият различен Reel вече е тестван; виж §12. Това не е разрешение за автоматично започване на теста и не удостоверява Final Static ACCEPT. Не започваме animations преди изрично owner Final Static ACCEPT.
 
 ---
 
@@ -176,4 +176,28 @@ Temporal Layer Authority и per-caption Fusion mask integration са импле�
 - В края на успешно съществуващо Phase6 → F09 Bridge изпълнение добавяме автоматичен MP4 (H.264) proof export на точния финален derivative timeline чрез наличния Resolve Scripting API. Не изискваме второ Bridge стартиране, ръчен Deliver export или AI agent, управляващ GUI. Използваме действителната timeline resolution и fps, без неявно преобразуване към project defaults. Идентичността на timeline/run и реалните render параметри/резултат се записват в съществуващия run report. Export failure се обозначава отделно от успешното application; не обявяваме визуален ACCEPT без реален proof.
 - С една PowerShell команда се събират matching source video, proof MP4 и съответните existing JSON/log artifacts в един ZIP. При нужда ChatGPT извлича синхронизирани сравнителни кадри от видеата и оценява geometry, composition, hierarchy, style и timing. Не изискваме ръчно събиране на screenshots по подразбиране. Не изграждаме отделен QA framework или нова инфраструктура.
 - Работният интерфейс до създаването на mini web app остава: една PowerShell команда → съществуващият човешки Top 3 HTML избор → един `VC_Run_Agent_Task` → автоматичен proof; отделна copy/paste команда за ZIP result collection. За необходим локален контекст, ZIP patches и Git действия ChatGPT предоставя конкретни Windows PowerShell 5.1 команди, без потребителят да търси файлове ръчно. Оперативните правила са в AGENTS.md.
-- Това е одобрено продуктово решение, не твърдение за вече имплементиран или валидиран автоматичен export. Не променя текущата Win Condition, не отменя човешкото визуално приемане и не разрешава автоматично започване на animations или друга задача.
+- Това е одобрено продуктово решение. Full MP4 export и отделният captions-only export вече са live доказани на Reel 3; combined двоен export при следващ свеж run предстои да бъде потвърден (виж §12). Не променя текущата Win Condition, не отменя човешкото визуално приемане и не разрешава автоматично започване на animations или друга задача.
+
+---
+
+## 12. Static generalization след третия Reel — 02.12.2026
+
+### 12.1. Потвърдени продуктови решения и технически граници
+
+- Owner поставя бързия доказан напредък над абсолютния срок. 06.12.2026 остава ориентир, не причина да приемаме систематично грешно Editing DNA. Stress testing е полезно доказателство за зрялост на процеса, не самостоятелно доказателство за MVP completion.
+- Използваме трите реални Reels DZsqH7auhjt, Df2FOWBhCrR и DdcjzkthTA7 като задължителни regression controls. При всяка съществена static поправка един и същ production код трябва да се провери на трите, с реален output и сравнение спрямо source и приетите checkpoints. Без hardcoded Reel/word fixes и без нов regression framework. Предишните proofs не удостоверяват бъдещите промени. Броят editable captions не е фиксирана цел; доказано излишните/липсващите елементи могат да променят броя.
+- Native reconstruction използва реалния анализиран aspect ratio и compiler timebase; запазваме original source FPS отделно. Автоматичният Resolve project използва compiled timeline resolution/FPS, не старите project defaults. Не налагаме 60 fps върху 24 fps compiler execution и не строим специални black-bar правила. При бъдещо crop/fit/reframe трябва едновременно да се трансформират видеото и caption координатите; универсален reframe не е доказан или текуща нова задача.
+- Автоматичен full MP4 + captions-only MP4 от точния F09 derivative, без втори click в нормалния combined flow. Изолираният export използва временно копие и действителните generated tracks, пази основния timeline и се проверява по resolution/FPS/frame count/run identity. Черният фон не доказва отсъствие на черни glyphs. Събираме source, двата renders и existing reports чрез точна PowerShell ZIP команда. ChatGPT поема първичната груба visual QA и диагностика; owner проверява фините детайли и решава ACCEPT. Sampling не е доказателство за 100% visual defect recall.
+- Потвърден live proof: 169/169 F09 captions, 0 failures, source/timeline 1916×1080, reconstruction 24 fps, 1286 frames; Full MP4 и captions-only export успешни, временният timeline премахнат. 98/169 позиции остават legacy/unverified, 99/169 размери estimated, 128/169 цветове legacy; 169/169 Bold. Това е structural success, но Final Static = FIX. Източници: VC_AUTO_PROJECT_PROOF_RESULT.zip и VC_CAPTIONS_ONLY_RESULT.zip; visual audit: VC_CAPTIONS_ONLY_VISUAL_COMPARISON.zip и owner screenshots. Combined автоматичен двоен export предстои да бъде потвърден в свеж run.
+
+### 12.2. Следващи поправки в текущата задача 1.9 (owner-controlled)
+
+Това е договореният фокус, а не разрешение за автономно изпълнение. Трите поправки са част от съществуващия Static milestone, без нова архитектура или разширение на MVP. Проверяваме причините в актуалния код и evidence преди промяна.
+
+1. **Visual Authority Recovery.** Различаваме coordinate mapping от visual ownership/association и detection coverage. Правилната позиция не компенсира липсваща визуална identity или неправилен текст. Използваме надеждно наблюдавания текст/case/punctuation, групиране и visibility пред transcript fallback; Whisper остава semantic support и не се заменя с измислен OCR текст. Доказано отсъствие не трябва да поражда editable captions само заради речта, но OCR miss самостоятелно не доказва отсъствие. Запазваме semantic ledger, uncertainty, persistence и deliberate co-visible members. Примерите от audit-а са диагностични, не production exceptions.
+2. **Typography & Appearance Recovery.** Font height не доказва weight; unknown italic не доказва normal. Проследяваме grouping, candidate scoring, owner selection и native application; размер, weight, italic, condensed proportions, fill, opacity, stroke/shadow са различни свойства. Преизползваме наличните glyph measurements, Top 3 и local assets. Не измисляме точна alpha при сложен фон, не смесваме brightness/animated fade с доказана static opacity. Целта е запазване на значимото стилово разнообразие, не exact font идентичност без доказателство.
+3. **Final Relative Composition.** След възстановяване на visual authority и appearance използваме относителни anchors, hierarchy, spacing, alignment, persistence и пропорции, включително left/right/split и асиметрия около subject-а. Няма универсална фиксирана композиция. Разграничаваме italic от rotation и perspective. При надежден evidence и наличен прост native механизъм запазваме/прилагаме static rotation или plane pattern; пълната автоматична 3D/perspective реконструкция не става нов MVP gate. Automatic Occlusion Classification остава DEFER по §9.2; не рестартираме разследването.
+
+### 12.3. Final Static gate
+
+За всяка съществена поправка — regression на трите Reels с един и същ код, валидни analysis caches и актуални зависими selections; full и captions-only renders, сравнение с действителния source, без материално влошаване на приетите patterns. Изолираните сложни edge cases могат да останат explicit optional/unknown/DEFER по §9, но systematic пропуски в presence, text, composition, typography или misleading DNA остават FIX. Owner Final Static ACCEPT е необходим преди animations. Следващият предложен фокус е Visual Authority Recovery; точният обхват/следващата стъпка се определят от owner. Задачи 2–5 и след-MVP обхватът остават непроменени.
