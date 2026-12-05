@@ -59,7 +59,7 @@ else:
     from caption_text_evidence import visual_text_supports_label
 
 
-ANALYSIS_VERSION = "caption_style_v5_5_temporal_authority"
+ANALYSIS_VERSION = "caption_style_v5_8_contrast_recovery"
 SCHEMA = "video_cloner_caption_style"
 SCHEMA_VERSION = "3.3"
 OBSERVATION_FLOOR_FPS = 10.0
@@ -955,6 +955,169 @@ def run_ocr(ocr: Any, frame_path: str) -> Any:
     return ocr.ocr(frame_path, cls=False)
 
 
+def height_recovery_needed(detections: Sequence[Dict[str, Any]]) -> bool:
+    accepted = [d for d in detections if d.get("classifier_accepted")]
+    # The secondary detector targets missing regions and exceptionally tall
+    # glyphs, not every ordinary caption. Do not use orientation as a trigger.
+    return not accepted or any(
+        safe_float(d.get("estimated_font_height_ratio"), 0.0) >= 0.10
+        for d in accepted
+    )
+
+
+def height_recovery_lines(ocr: Any, frame: np.ndarray) -> List[Tuple[Any, ...]]:
+    h, w = frame.shape[:2]
+    nh = max(1, round(h * 0.35))
+    compressed = cv2.resize(frame, (w, nh), interpolation=cv2.INTER_AREA)
+    return [
+        ([[float(x), float(y) * h / nh] for x, y in box], text, confidence,
+         "height_compressed_recovery")
+        for box, text, confidence in parse_paddle_result(ocr.ocr(compressed, cls=False))
+    ]
+
+
+def recovery_detection(frame: np.ndarray, line: Tuple[Any, ...],
+                       direct: Sequence[Dict[str, Any]], context: Dict[str, Any],
+                       args: argparse.Namespace) -> Optional[Dict[str, Any]]:
+    box, text, confidence, provenance = line
+    style = estimate_caption_style(frame, box)
+    if not style:
+        return None
+    # Only the large-glyph mechanism has positive evidence. Preserve direct
+    # caption authority and do not duplicate an already accepted region.
+    det = {"text": clean_text(text), "confidence": round(float(confidence), 4),
+           "source_provenance": provenance, **style}
+    accepted, score = classify_caption_candidate(det, context, args)
+    bbox = det.get("bbox")
+    overlap = any(d.get("classifier_accepted") and d.get("bbox") and bbox
+                  and _smaller_bbox_coverage(bbox, d["bbox"]) >= 0.50 for d in direct)
+    # A local spoken cue is additional evidence, not a substitute for pixels.
+    # Keep uncertain spellings as raw hypotheses. A repeated truncated read
+    # can otherwise overwrite correct speech in downstream reconciliation.
+    # Compare whole words/phrases, not isolated characters in a long context.
+    nearby = [c for c in context.get("cues", [])
+              if c.get("source") == "subtitle_candidates"
+              and c["start"] - 0.5 <= context["timestamp"] <= c["end"] + 0.5]
+    norm = normalize_match_text(text)
+    similarity = max((difflib.SequenceMatcher(None, norm, normalize_match_text(c.get("text"))).ratio()
+                      for c in nearby), default=0.0)
+    eligible = (accepted and not overlap and not is_noise_text(text)
+                and confidence >= 0.65 and safe_float(det.get("estimated_font_height_ratio"), 0.0) >= 0.10
+                and similarity == 1.0)
+    det.update(classifier_accepted=False, is_caption_candidate=False, is_subtitle_candidate=False,
+               caption_score={**score, "reason": "recovery_unconfirmed"},
+               candidate_reason="recovery_unconfirmed",
+               recovery_evidence={"eligible": bool(eligible), "local_cue_similarity": round(similarity, 4),
+                                  "overlaps_accepted_region": bool(overlap),
+                                  "active_exact_cue": any(normalize_match_text(c.get("text")) == norm
+                                                          and c["start"] <= context["timestamp"] <= c["end"]
+                                                          for c in nearby),
+                                  "original_classifier": score, "source_quad": box})
+    if eligible:
+        det["caption_role"] = "hook_caption" if score.get("reason") == "visual_hook_caption" else "spoken_caption"
+    return det
+
+
+def contrast_recovery_detections(ocr: Any, frame: np.ndarray,
+                                detections: Sequence[Dict[str, Any]],
+                                context: Dict[str, Any], args: argparse.Namespace) -> List[Dict[str, Any]]:
+    """Re-read a rejected large-glyph region; never replace accepted OCR.
+
+    Recognition of a padded crop alone has no geometry authority. Require a
+    separated foreground on the original pixels before emitting a new box.
+    Raw detector and recognizer observations remain independently available.
+    """
+    h, w = frame.shape[:2]
+    result = []
+    for seed in detections:
+        ev = seed.get("recovery_evidence") or {}
+        if (seed.get("source_provenance") != "height_compressed_recovery"
+                or ev.get("eligible") or ev.get("overlaps_accepted_region")
+                or seed.get("classifier_accepted") or not seed.get("bbox")
+                or not 0.60 <= safe_float(ev.get("local_cue_similarity"), 0.0) < 1.0
+                or safe_float(seed.get("confidence"), 0.0) < 0.65
+                or safe_float(seed.get("estimated_font_height_ratio"), 0.0) < 0.10):
+            continue
+        x, y, X, Y = map(int, seed["bbox"])
+        pad = round(0.15 * max(X-x, Y-y))
+        x, y, X, Y = max(0, x-pad), max(0, y-pad//3), min(w, X+pad), min(h, Y+pad//3)
+        crop = frame[y:Y, x:X]
+        if crop.size == 0:
+            continue
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        # Reuse the exact successful local-contrast recognizer input.
+        enhanced = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(gray)
+        enhanced = cv2.addWeighted(enhanced, 1.5, cv2.GaussianBlur(enhanced, (0, 0), 2), -0.5, 0)
+        reads = ocr.text_recognizer([cv2.cvtColor(enhanced, cv2.COLOR_GRAY2BGR)])
+        reads = reads[0] if isinstance(reads, tuple) else reads
+        diagnostic = {"method": "local_contrast", "crop_bbox": [x, y, X, Y],
+                      "reads": [{"text": str(r[0]), "confidence": float(r[1])} for r in reads or []]}
+        seed["contrast_reread"] = diagnostic
+        # A flat, well-separated background is necessary for this simple
+        # source-pixel bounds recovery; otherwise retain only the raw read.
+        _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        border = np.concatenate((binary[0], binary[-1], binary[:, 0], binary[:, -1]))
+        white = float(np.mean(border > 0))
+        if max(white, 1.0-white) < 0.95:
+            continue
+        mask = (binary == 0) if white > 0.5 else (binary > 0)
+        if not 0.10 <= float(mask.mean()) <= 0.80:
+            continue
+        a, b, bw, bh = cv2.boundingRect(mask.astype(np.uint8))
+        if a <= 0 or b <= 0 or a+bw >= crop.shape[1] or b+bh >= crop.shape[0]:
+            continue
+        bounds = [x+a, y+b, x+a+bw, y+b+bh]
+        if _smaller_bbox_coverage(bounds, seed["bbox"]) < 0.80:
+            continue
+        diagnostic["foreground_bbox"] = bounds
+        quad = [[bounds[0], bounds[1]], [bounds[2], bounds[1]],
+                [bounds[2], bounds[3]], [bounds[0], bounds[3]]]
+        for read in diagnostic["reads"]:
+            if read["confidence"] < 0.85 or normalize_match_text(read["text"]) == normalize_match_text(seed["text"]):
+                continue
+            det = recovery_detection(frame, (quad, read["text"], read["confidence"], "local_contrast_recovery"),
+                                     [*detections, *result], context, args)
+            if det is not None:
+                det["recovery_evidence"].update(seed_text=seed["text"], seed_bbox=seed["bbox"],
+                    recognition_crop_bbox=diagnostic["crop_bbox"], geometry_method="separated_source_foreground")
+                result.append(det)
+    return result
+
+
+def confirm_height_recoveries(frame_results: List[Dict[str, Any]]) -> None:
+    # Confirm only with an independent neighboring positive observation, or a
+    # strong exact local cue and strong OCR on the actual source pixels.
+    # Rejected hypotheses must not enter the weak-continuation path.
+    candidates = [(float(f["timestamp"]), d) for f in frame_results
+                  for d in f.get("detections", [])
+                  if d.get("source_provenance") in {"height_compressed_recovery", "local_contrast_recovery"}
+                  and d.get("recovery_evidence", {}).get("eligible")]
+    confirmed_by_time: Dict[float, List[Dict[str, Any]]] = {}
+    for t, d in sorted(candidates, key=lambda row: (row[1]["source_provenance"] != "height_compressed_recovery", -row[1]["confidence"])):
+        ev = d["recovery_evidence"]
+        repeated = any(0 < abs(t - ot) <= CONTINUATION_MAX_GAP_SEC + 1e-9
+                       and d["source_provenance"] == other["source_provenance"]
+                       and (normalize_match_text(d["text"]) == normalize_match_text(other["text"])
+                            if d["source_provenance"] == "local_contrast_recovery"
+                            else _same_visible_caption_text(d["text"], other["text"]))
+                       and _compatible_continuation(d, other)
+                       for ot, other in candidates)
+        exact = ev["active_exact_cue"] and (d["confidence"] >= 0.90 or
+                    (d["confidence"] >= 0.65 and safe_float(d.get("estimated_font_height_ratio"), 0.0) >= 0.25))
+        ev["temporal_corroboration"] = repeated
+        ev["exact_active_cue_with_visual_support"] = exact
+        overlap = any(_smaller_bbox_coverage(d["bbox"], other["bbox"]) >= 0.50
+                      for other in confirmed_by_time.get(t, []))
+        ev["overlaps_confirmed_recovery"] = overlap
+        # Crop recognition must be repeated in a second compatible observation;
+        # a single speech match is insufficient to promote a reread.
+        if (repeated or (exact and d.get("source_provenance") == "height_compressed_recovery")) and not overlap:
+            confirmed_by_time.setdefault(t, []).append(d)
+            d.update(classifier_accepted=True, is_caption_candidate=True, is_subtitle_candidate=True,
+                     caption_score=ev["original_classifier"],
+                     candidate_reason=ev["original_classifier"]["reason"])
+
+
 def _perspective_crop(image: np.ndarray, box: Any) -> Optional[np.ndarray]:
     points = normalize_box(box)
     if not points:
@@ -1458,7 +1621,7 @@ def apply_short_caption_continuations(
 
             provenance = (
                 "accepted_refined"
-                if accepted and det.get("source_provenance") == "crop_refined_child"
+                if accepted and det.get("source_provenance") in {"crop_refined_child", "height_compressed_recovery", "local_contrast_recovery"}
                 else "accepted_direct"
                 if accepted
                 else "rejected_visual_continuation"
@@ -1780,6 +1943,7 @@ def group_caption_candidates(candidates: List[Dict[str, Any]], frame_shape: Tupl
                 "continuous_visual_identity_inferred_end": item.get("continuous_visual_identity_inferred_end"),
                 "continuous_visual_identity_interval_semantics": item.get("continuous_visual_identity_interval_semantics"),
                 "observation_provenance": item.get("observation_provenance"),
+                "source_provenance": item.get("source_provenance"),
                 "observed_bbox": item.get("observed_bbox"),
                 "observed_timestamp": item.get("observed_timestamp"),
                 "inferred_visibility_end": item.get("inferred_visibility_end"),
@@ -2003,8 +2167,8 @@ def build_style_profiles(groups: List[Dict[str, Any]], video_info: Dict[str, Any
             },
             "typography": {
                 "font_family": "unknown",
-                "font_weight": "bold" if (font_h_ratio or 0) >= 0.05 or stroke_ratio >= 0.35 else "semibold_or_regular",
-                "font_style": "normal_or_unknown",
+                "font_weight": "unknown",
+                "font_style": "unknown",
                 "font_height_px": font_h_px,
                 "font_height_ratio": round(float(font_h_ratio), 5) if font_h_ratio is not None else None,
                 "case_style": case_style,
@@ -2070,7 +2234,7 @@ def build_caption_style_resolved(profiles: List[Dict[str, Any]], groups: List[Di
             "source": "transcript_aware_viral_ocr",
             "confidence": {"label": "none", "score": 0.0, "frame_coverage_ratio": 0.0, "frames_with_subtitles": 0, "frames_analyzed": frames_analyzed, "subtitle_groups_count": 0},
             "placement": {"position": "bottom_center", "vertical_zone": "bottom", "horizontal_align": "center", "anchor": {"x": 0.5, "y": 0.72, "coordinate_space": "normalized_frame"}, "safe_area": {"respect_safe_area": True, "recommended_bottom_margin_ratio": 0.10}},
-            "typography": {"font_family": "unknown", "font_weight": "regular_or_unknown", "font_style": "normal_or_unknown", "font_height_px": None, "font_height_ratio": None, "case_style": "unknown", "density": {"label": "unknown"}},
+            "typography": {"font_family": "unknown", "font_weight": "unknown", "font_style": "unknown", "font_height_px": None, "font_height_ratio": None, "case_style": "unknown", "density": {"label": "unknown"}},
             "colors": {"fill": "#ffffff", "stroke": "#000000", "shadow": "#000000", "background": None},
             "stroke": {"enabled": False, "color": "#000000", "width_px_estimate": None},
             "shadow": {"enabled": False, "color": "#000000", "opacity_estimate": 0.0, "blur_px_estimate": None},
@@ -2579,8 +2743,8 @@ def aggregate_style_event(
         },
         "typography": {
             "font_family": "unknown",
-            "font_weight": "bold" if (safe_float(font_ratio, 0.0) >= 0.05 or stroke_ratio >= 0.35) else "semibold_or_regular",
-            "font_style": "normal_or_unknown",
+            "font_weight": "unknown",
+            "font_style": "unknown",
             "font_height_px": int(round(font_px)) if font_px is not None else None,
             "font_height_ratio": round(float(font_ratio), 5) if font_ratio is not None else None,
             "case_style": infer_case_style(observed_texts or [text]),
@@ -2627,6 +2791,7 @@ def aggregate_style_event(
                 "tracklet_id": g.get("tracklet_id"),
                 "continuous_visual_identity_id": g.get("continuous_visual_identity_id"),
                 "observation_provenance": g.get("observation_provenance"),
+                "source_provenance": g.get("source_provenance"),
                 "observed_timestamp": g.get("observed_timestamp"),
                 "inferred_visibility_end": g.get("inferred_visibility_end"),
                 "composition": g.get("composition"),
@@ -3132,6 +3297,23 @@ def run(args: argparse.Namespace) -> None:
                 det["caption_role"] = "hook_caption" if score_info.get("reason") == "visual_hook_caption" else "spoken_caption"
             detections.append(det)
 
+        if args.mode != "legacy" and height_recovery_needed(detections):
+            try:
+                for line in height_recovery_lines(ocr, frame):
+                    recovered = recovery_detection(frame, line, detections, context, args)
+                    if recovered is not None:
+                        detections.append(recovered)
+            except Exception as exc:
+                errors.append({"timestamp": timestamp, "frame_path": frame_path,
+                               "error": f"Height recovery failed: {exc}"})
+
+        if args.mode != "legacy":
+            try:
+                detections.extend(contrast_recovery_detections(ocr, frame, detections, context, args))
+            except Exception as exc:
+                errors.append({"timestamp": timestamp, "frame_path": frame_path,
+                               "error": f"Contrast recovery failed: {exc}"})
+
         frame_result = {
             "timestamp": round(timestamp, 4),
             "frame_index": item.get("index"),
@@ -3149,6 +3331,7 @@ def run(args: argparse.Namespace) -> None:
     ocr_runtime["successful_ocr_frames"] = successful_ocr_frames
     source_fps = safe_float(video_info.get("fps"), OBSERVATION_FLOOR_FPS)
     observation_period_sec = 1.0 / min(OBSERVATION_FLOOR_FPS, source_fps)
+    confirm_height_recoveries(frame_results)
     apply_short_caption_continuations(
         frame_results,
         observation_period_sec=observation_period_sec,

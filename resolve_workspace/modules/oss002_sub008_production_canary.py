@@ -228,12 +228,29 @@ def _matches(actual: Any, expected: Any) -> bool:
 def _set_static_style(tool: Any, style: dict[str, Any]) -> dict[str, Any]:
     rows = []
     for name, expected in style.items():
-        returned = carrier._call(tool, "SetInput", name, expected)
+        # Fusion shading appearance is a discrete selector, not a float slider.
+        # Preserve the expected style but pass enum values as integers.
+        sent = int(expected) if name.startswith("ElementShape") else expected
+        returned = carrier._call(tool, "SetInput", name, sent)
         actual = animation.read_input(tool, name, 0)
         matched = _matches(actual, expected)
+        if not matched and name.startswith("ElementShape"):
+            # Fusion can materialize a shading input lazily. Probe its current
+            # value, then make one more strictly verified write if necessary.
+            current = carrier._call(tool, "GetInput", name)
+            if _matches(current, expected):
+                actual, matched = current, True
+            else:
+                returned = carrier._call(tool, "SetInput", name, sent)
+                actual = animation.read_input(tool, name, 0)
+                matched = _matches(actual, expected)
+                if not matched:
+                    current = carrier._call(tool, "GetInput", name)
+                    if _matches(current, expected):
+                        actual, matched = current, True
         rows.append({"input": name, "expected": expected, "actual": actual, "returned": returned, "matched": matched})
         if not matched:
-            raise RuntimeError(f"static_style_readback:{name}")
+            raise RuntimeError(f"static_style_readback:{name}:expected={expected!r}:actual={actual!r}:returned={returned!r}")
     return {"ok": True, "rows": rows}
 
 

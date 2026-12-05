@@ -264,3 +264,33 @@ Temporal Layer Authority и per-caption Fusion mask integration са импле�
 - Обединяваме свързани обратими поправки в изрично разрешен batch до следващия acceptance gate. При всяка промяна използваме конкретно evidence и целеви евтини offline проверки; не повтаряме целия три-Reel live regression след всяка малка поправка. При блокираща или рискова промяна правим само необходимата проверка. Финалният regression е върху един и същ кандидат код и трите Reels, с реалните full и captions-only MP4 proofs.
 - Запазваме работещия two-step PowerShell/Resolve protocol, автоматичното пакетиране и визуалния review. Собственикът решава ACCEPT/FIX/DEFER след завършен batch; няма автоматично преминаване към следващ milestone. Документацията се актуализира при договорени решения, Git commit е owner-controlled. Не изграждаме нов test/QA framework или process layer.
 
+---
+
+## 15. Human-assisted Static MVP, Pattern Editor и следващи оптимизации — 04.12.2026 (owner decisions)
+
+Този раздел отразява изрично договорената промяна на продуктовия приоритет след three-Reel regression от 04.12.2026 и owner прегледите на Visual Pattern Editor V1–V3. При противоречие относно sequencing и acceptance критерий има предимство пред §§12.3, 13.1, 14.2–14.3. Историческите решения и evidence се запазват. Това не е разрешение за автономно започване на бъдещите задачи.
+
+### 15.1. Static MVP преди animations
+
+- Досегашният автоматичен Final Static не е визуално приет. Основните работещи patterns и всички приети механизми се запазват; критични системни regressions се поправят, а несигурни, повредени или липсващи patterns се предоставят за удобна редакторска корекция/добавяне. Не преследваме почти идеална изцяло автоматична реконструкция преди редакторска намеса. Допълнителните OCR fine-tuning експерименти и Automatic Occlusion Classification остават DEFER.
+- Новата непосредствена продуктова цел е работещ **human-assisted Static Smart Template MVP**: автоматично извлечено Editing DNA, редакторски корекции и reusable Smart Template SAVE/LOAD + реално APPLY. Проверяваме действителното editable Resolve приложение, запазването на работещите patterns, коригираните композиции и приложимостта при reuse; owner решава ACCEPT. Липсващият source evidence остава маркиран, а не се обявява за успешно автоматично възстановен. Следващите animation задачи започват само по изрично owner решение след приет Static MVP.
+- Visual Pattern Editor V1–V3 установиха работещ browser editing skeleton, включително free merge/split, drag/resize, snapping, layer order, direct text editing, font/face избор, Bold/Italic/Rotation, Undo/Redo и draft SAVE/LOAD. Това не е доказателство за native приложение. Преди animations приоритет са production Static Smart Template SAVE/LOAD и APPLY; използваме съществуващия Video Cloner/Resolve flow за прост proof или първите разрешени Auto Editor етапи, без предварително разширяване на Auto Editor. Точният подход се решава при отделната задача.
+
+### 15.2. Pattern Intelligence и Final Canvas
+
+- Разграничаваме последователни краткотрайни captions, едновременно видими композиции и постепенно изграждащи се композиции. Не визуализираме като едновременно налични взаимно изключващи се timing states; това подвежда редактора и може да доведе до изтриване на валидни captions. Запазваме original caption identities, lifecycle, source evidence и редакторските промени; автоматичното coupling е помощно предложение, а свободното ръчно merge/split остава достъпно.
+- Review routing: `Needs Edit` е конкретен материален дефект или съществена несигурност, изискваща редакторска намеса, а не просто липса на ръчно review. Надеждните обикновени one-liners не изискват задължително преглеждане. Непотвърденото evidence може да остане незадължителна проверка; не повишаваме confidence изкуствено и не обявяваме липсващо evidence за визуално ACCEPT. `Ready` не е owner acceptance; `Reviewed` е изрично редакторско решение. Целта е минимално активно correction time и фокус върху действително повредените patterns, без фиксиран лимит на Needs Edit. Очакването за под 10 от 38 предложения е ориентир, не договорен cap или доказана точност.
+- Magnetic resize snapping към reference elements и canvas допълва position snapping; запазваме свободното позициониране и изключването на snapping. Няма ново OCR разпознаване за този UI batch.
+
+### 15.3. DEFER — agent automation и минимален API
+
+- След работещ и owner-приет Static Smart Template SAVE/LOAD + APPLY: близка бъдеща задача (ориентировъчно ден–два след доказаната интеграция, не срок или обещание) за agent-assisted корекция на проблемни patterns и template library. Първо прост API proof чрез Video Cloner или изрично разрешен начален Auto Editor flow.
+- Преизползваме общия структуриран Smart Template/draft формат и стабилни identities. Минимални документирани операции за четене на patterns/evidence, корекция/добавяне/групиране и запис/прилагане, същата семантика като ръчния editor. Не е необходим предварителен REST backend или нова архитектура. Codex/ChatGPT може по-късно да предлага/изпълнява корекции през разрешен интерфейс, а редакторът запазва контрол. Не предполагаме, че agent решава сам липсващо визуално evidence. Текущият Browser ChatGPT implementation workflow не се променя.
+- API документацията и простият end-to-end agent/API тест са DEFER до стабилен production template contract и APPLY. Няма нова schema или имплементация на agent в текущия Canvas batch.
+
+### 15.4. DEFER — оптимизационни етапи и alpha feedback
+
+- След доказано работещ Static Smart Template и според owner sequencing: runtime измерване и optimization, deep speed optimization на действителните bottlenecks (analysis, cache/reuse, matching, compile, native application/render според measured evidence), целеви code cleanup и премахване на установен ненужен/дублиран код. Запазваме приетото поведение; оптимизациите се проверяват спрямо реални резултати, не са оправдание за предварителна архитектура или широк refactor.
+- Идентифицираме стъпките, които могат да се автоматизират чрез Codex/ChatGPT и минималния API, и документираме API/операциите, когато договорът е стабилен. Предпочитаме Automate/Reuse > Adapt > Simplify > Manual; owner разрешава всеки batch. Не започваме тези оптимизации и API документацията в текущата задача.
+- Реалното тестване от потребители/редактори, доброволното feedback и повторяемите конкретни проблеми са основният път за подобряване на Video Cloner в следващите месеци. Приоритизираме реална употреба и работещи deterministic corrections вместо непрекъснато fine-tuning върху ограничени тестови Reels. Правилата за Correction Intelligence и доброволно споделяне от §13.3 остават в сила.
+

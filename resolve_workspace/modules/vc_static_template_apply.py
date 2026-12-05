@@ -1,0 +1,688 @@
+"""Apply a saved static Smart Template through the existing combined F09 pipeline.
+
+Apply explicit editor properties, timed new elements, and requested caption layer order.
+Keep source identities and accepted static geometry intact.
+"""
+from pathlib import Path
+import copy
+import importlib.util
+import json
+import math
+import traceback
+
+MODULE_DIR=Path(__file__).resolve().parent
+
+def _load(name,path):
+    spec=importlib.util.spec_from_file_location(name,path)
+    module=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+def _require(ok,reason):
+    if not ok:raise RuntimeError(reason)
+
+def _one_tool(flash,comp,regid):
+    tools=[t for t in flash.fusion_tools(comp) if flash.fusion_tool_regid(t)==regid]
+    _require(len(tools)==1,f'expected one {regid}, got {len(tools)}')
+    return tools[0]
+
+def _carrier_map(timeline,flash,applied,states):
+    base=int(applied['phase6']['target']['snapshot']['video_track_count'])
+    count=int(timeline.GetTrackCount('video'))
+    start=int(timeline.GetStartFrame())
+    found={}
+    for track in range(base+1,count+1):
+        for item in timeline.GetItemListInTrack('video',track) or []:
+            name=flash.item_name(item)
+            _require(name.startswith('VC_F09_CAP_'),f'unexpected overlay {name}')
+            ordinal=int(name[len('VC_F09_CAP_'):])
+            _require(ordinal not in found and ordinal in states,f'unknown/duplicate carrier {ordinal}')
+            r=states[ordinal]
+            _require(flash.item_start(item)==start+r['start_frame'] and
+                     flash.item_duration(item)==r['end_frame']-r['start_frame'],
+                     f'carrier timing mismatch {ordinal}')
+            found[ordinal]=item
+    _require(set(found)==set(states),'carrier inventory mismatch')
+    return found
+
+def _all_states(template):
+    rows=[t for o in template['source_occurrences'] for r in o['roles'] for t in r['states']]
+    states={r['ordinal']:r for r in rows}
+    _require(len(states)==len(rows)==template['source_state_count'],'template states mismatch')
+    return states
+
+def _face_weight(face):
+    n=face.casefold().replace(' ','').replace('-','')
+    for key,weight in (('black',900),('heavy',900),('extrabold',800),('ultrabold',800),('semibold',600),('demibold',600),('bold',700),('medium',500),('extralight',200),('ultralight',200),('thin',100),('light',300)):
+        if key in n:return weight
+    return 400
+
+def _face_italic(face):
+    return 'italic' in face.casefold() or 'oblique' in face.casefold()
+
+def native_face(a,inventory):
+    """Same-family native face only. Match the editor's additive B/I toggles."""
+    family,face=a['font'],a['face']
+    base=inventory.get(family,{}).get(face,{})
+    weight=int(base.get('weight') or _face_weight(face))
+    italic=bool(base.get('italic',_face_italic(face)))
+    target_weight=max(700,weight) if a['bold'] else weight
+    target_italic=italic or a['italic']
+    if (weight,italic)==(target_weight,target_italic):return face
+    options=[]
+    for name,meta in inventory.get(family,{}).items():
+        w=int(meta.get('weight') or _face_weight(name))
+        i=bool(meta.get('italic',_face_italic(name)))
+        if i!=target_italic or (a['bold'] and w<700):continue
+        options.append((abs(w-target_weight),name.casefold(),name))
+    return min(options)[2] if options else None
+
+def diagnostic_plan(template,inventory=None):
+    """Project supported operations; do not mutate saved template."""
+    ops=[];deferred=copy.deepcopy(template['unresolved_application'])
+    inventory=inventory or {}
+    for original in template['explicit_operations']+template.get('added_operations',[]):
+        op=copy.deepcopy(original);a=op['resolved_appearance'];changes=op['editor_changes']
+        if not a['hidden'] and (a['bold'] or a['italic']):
+            face=native_face(a,inventory)
+            if face is None:
+                for field in ('bold','italic'):
+                    if a[field] and field in changes:
+                        deferred.append({'caption_id':op['caption_id'],'ordinal':op['ordinal'],'field':field,'requested':changes[field],'reason':'requested_formatting_has_no_matching_native_face'})
+                        a[field]=op['source_appearance'].get(field,False) if op['ordinal']<=template['source_state_count'] else False
+                        changes.pop(field,None)
+            else:
+                op['native_face']=face
+        if changes:ops.append(op)
+    return ops,deferred
+
+def _rgb(hexcolor,n):
+    return {f'{key}{n}':int(hexcolor[i:i+2],16)/255 for key,i in zip(('Red','Green','Blue'),(1,3,5))}
+
+EFFECT_KEYS={'opacity','shadow','shadowColor','shadowBlur','shadowX','shadowY','outline','outlineColor','outlineWidth'}
+OUTLINE_ELEMENT=2
+LEGACY_SHADOW_ELEMENT=3
+SHADOW_ELEMENT=4
+
+def _value_equal(a,b,eps=1e-9):
+    if isinstance(a,(int,float)) and isinstance(b,(int,float)):
+        return abs(float(a)-float(b))<=eps
+    if isinstance(a,(list,tuple)) and isinstance(b,(list,tuple)) and len(a)==len(b):
+        return all(_value_equal(x,y,eps) for x,y in zip(a,b))
+    if isinstance(a,dict) and isinstance(b,dict) and set(a)==set(b):
+        return all(_value_equal(a[k],b[k],eps) for k in a)
+    return a==b
+
+def _snapshot_signature(flash,comp,text,merge,frame):
+    sig={'text':{},'transforms':[]}
+    for k in ('StyledText','Font','Style','Size','Center','Red1','Green1','Blue1'):
+        read=flash.read_input(text,k,frame)
+        if read.get('ok'):sig['text'][k]=read.get('value')
+    for tool in [t for t in flash.fusion_tools(comp) if flash.fusion_tool_regid(t)=='Transform']:
+        row={}
+        for k in ('UseSizeAndAspect','Center','Pivot','XSize','YSize','Angle'):
+            read=flash.read_input(tool,k,frame)
+            if read.get('ok'):row[k]=read.get('value')
+        sig['transforms'].append((tool,row))
+    read=flash.read_input(merge,'Blend',frame)
+    if read.get('ok'):sig['merge_blend']=read.get('value')
+    return sig
+
+def _verify_signature(flash,frame,sig,text,merge):
+    mismatches=[]
+    for k,expected in sig['text'].items():
+        actual=flash.read_input(text,k,frame)
+        if not actual.get('ok') or not _value_equal(actual.get('value'),expected):
+            mismatches.append(('text',k,expected,actual.get('value')))
+    for tool,row in sig['transforms']:
+        for k,expected in row.items():
+            actual=flash.read_input(tool,k,frame)
+            if not actual.get('ok') or not _value_equal(actual.get('value'),expected):
+                mismatches.append(('transform',tool,k,expected,actual.get('value')))
+    if 'merge_blend' in sig:
+        actual=flash.read_input(merge,'Blend',frame)
+        if not actual.get('ok') or not _value_equal(actual.get('value'),sig['merge_blend']):
+            mismatches.append(('merge','Blend',sig['merge_blend'],actual.get('value')))
+    return mismatches
+
+def _restore_signature(writer,sig,text,merge):
+    rows=[]
+    if sig['text']:rows += writer(text,{k:v for k,v in sig['text'].items()})['rows']
+    for tool,row in sig['transforms']:
+        if row:rows += writer(tool,row)['rows']
+    if 'merge_blend' in sig:rows += writer(merge,{'Blend':sig['merge_blend']})['rows']
+    return rows
+
+def _upstream(flash,tool,input_name):
+    inp=flash.find_input_object(tool,input_name)
+    _require(inp is not None,f'input missing: {input_name}')
+    out=flash.safe_call(inp,'GetConnectedOutput',default=None)
+    _require(out is not None,f'input disconnected: {input_name}')
+    upstream=flash.safe_call(out,'GetTool',default=None)
+    _require(upstream is not None,f'upstream tool missing: {input_name}')
+    return upstream
+
+def _tool_name(tool):
+    return str((tool.GetAttrs() or {}).get('TOOLS_Name',''))
+
+def _shadow_node(comp,text,merge,writer,flash,frame,W,H,a):
+    """Native image-alpha Shadow after geometry and before group opacity.
+
+    Shadow.Softness is a fraction of image width (not Text+ slider units).
+    An external measured ramp of ~1.1*W*Softness at 10-90% gives an
+    approximate Gaussian sigma mapping: 2.563/1.1. Not exact kernel parity.
+    The existing caption foreground remains editable and is never refitted.
+    """
+    rows=[]
+    source=_upstream(flash,merge,'Foreground')
+    _require(flash.fusion_tool_regid(source) in ('TextPlus','Transform'),
+             'unexpected caption foreground; refusing to replace existing effects')
+    _require(bool(_tool_name(source)),'missing foreground tool identity')
+    _require(not any(flash.fusion_tool_regid(t)=='Shadow' for t in flash.fusion_tools(comp)),
+             'existing Shadow node; expected pristine saved baseline')
+    prior={k:flash.read_input(text,k,frame) for k in ('Enabled3','Enabled4')}
+    _require(all(v.get('ok') for v in prior.values()),'legacy shading state unavailable')
+    if not a['shadow']:
+        return writer(text,{'Enabled3':0.,'Enabled4':0.})['rows']
+    node=None
+    try:
+        # Avoid implicit flow insertion. Explicitly connect and read the flow.
+        flash.safe_call(comp,'SetActiveTool',None,default=None)
+        node=flash.safe_call(comp,'AddTool','Shadow',-32768,-32768,default=None)
+        _require(node is not None and flash.fusion_tool_regid(node)=='Shadow','native Shadow tool unavailable')
+        _require(bool(_tool_name(node)),'missing Shadow tool identity')
+        _require(flash.connect_tool(source,node,'Input').get('ok') is True,'Shadow input connection failed')
+        _require(_tool_name(_upstream(flash,node,'Input'))==_tool_name(source),'Shadow input readback mismatch')
+        # Native Shadow centered offset is (0.5, 0.5); Y increases upward.
+        values={'ShadowOffset':[.5+float(a['shadowX'])/W,.5-float(a['shadowY'])/H],
+                'Softness':float(a['shadowBlur'])*2.33/W,
+                'Red':int(a['shadowColor'][1:3],16)/255.,
+                'Green':int(a['shadowColor'][3:5],16)/255.,
+                'Blue':int(a['shadowColor'][5:7],16)/255.,
+                'Alpha':.9,'LightDistance':1.}
+        # Serialized native Shadow settings use Shadow=1 for shadow-only.
+        # Leave the newly created node in its default Image with Shadow mode.
+        output_mode=flash.read_input(node,'Shadow',frame)
+        if output_mode.get('ok'):
+            _require(_value_equal(output_mode.get('value'),0.),'unexpected default Shadow output mode')
+        missing=[k for k in values if not flash.read_input(node,k,frame).get('ok')]
+        _require(not missing,'Shadow inputs unavailable: '+repr(missing))
+        rows+=writer(node,values)['rows']
+        rows+=writer(text,{'Enabled3':0.,'Enabled4':0.})['rows']
+        _require(flash.connect_tool(node,merge,'Foreground').get('ok') is True,'Shadow output connection failed')
+        _require(_tool_name(_upstream(flash,merge,'Foreground'))==_tool_name(node),'Shadow output readback mismatch')
+        rows.append({'effect':'native_shadow_node','tool':_tool_name(node),
+                     'foreground':_tool_name(source),'output_mode':output_mode,
+                     'blur_sigma_requested_px':float(a['shadowBlur']),
+                     'connection_verified':True})
+        return rows
+    except Exception as exc:
+        # Only the disposable derivative is edited. Reconnect original flow
+        # and restore shading if this node cannot be configured.
+        rollback_errors=[]
+        try:
+            _require(flash.connect_tool(source,merge,'Foreground').get('ok') is True,'foreground restore failed')
+            _require(_tool_name(_upstream(flash,merge,'Foreground'))==_tool_name(source),'foreground restore readback mismatch')
+        except Exception as e:rollback_errors.append(str(e))
+        try:writer(text,{k:v['value'] for k,v in prior.items()})
+        except Exception as e:rollback_errors.append(str(e))
+        if node is not None:
+            flash.safe_call(node,'Delete',default=None)
+        raise RuntimeError(f'{exc}; rollback errors={rollback_errors}') from exc
+
+
+def _appearance_effects(comp,text,merge,writer,flash,frame,W,H,a,changes,geometry):
+    """Text+ native shading; sizes are approximate native conversions, not pixel proof.
+    Opacity uses the final transparent Merge so it also affects stroke and shadow.
+    """
+    rows=[];errors=[]
+    scales=(geometry or {}).get('native_axis_scales',[1.,1.]);sx,sy=scales
+    try:
+        if {'outline','outlineColor','outlineWidth'} & changes.keys():
+            element=OUTLINE_ELEMENT
+            if a['outline'] and a['outlineWidth']>0:
+                size=flash.read_input(text,'Size',frame)
+                _require(size['ok'] and float(size['value'])>0,'outline font size unavailable')
+                font_px=float(size['value'])*W/1.5
+                thickness=float(a['outlineWidth'])/(font_px*math.sqrt(sx*sy))
+                values={f'Enabled{element}':1.,f'ElementShape{element}':1.,f'Thickness{element}':thickness,
+                        f'OutsideOnly{element}':1.,f'Alpha{element}':1.,**_rgb(a['outlineColor'],element)}
+            else:values={f'Enabled{element}':0.}
+            rows+=writer(text,values)['rows']
+    except Exception as exc:errors.append({'effect':'outline','error':f'{type(exc).__name__}: {exc}'})
+    try:
+        if {'shadow','shadowColor','shadowBlur','shadowX','shadowY'} & changes.keys():
+            rows+=_shadow_node(comp,text,merge,writer,flash,frame,W,H,a)
+    except Exception as exc:errors.append({'effect':'shadow','error':f'{type(exc).__name__}: {exc}'})
+    try:
+        if 'opacity' in changes:rows+=writer(merge,{'Blend':float(a['opacity'])})['rows']
+    except Exception as exc:errors.append({'effect':'opacity','error':f'{type(exc).__name__}: {exc}'})
+    return rows,errors
+
+
+def _center(bounds,W,H):
+    l,b,r,t=bounds
+    return [(l+r)/(2*W),(b+t)/(2*H)]
+
+def _extent(bounds):
+    l,b,r,t=bounds
+    return r-l,t-b
+
+def _geometry(flash,f09,writer,comp,text,merge,frame,W,H,appearance):
+    """Use a native editable Transform for independent axes, not a new text renderer."""
+    raw=f09._native_text_rect(text,frame,W,H)
+    bw,bh=_extent(raw)
+    target=[appearance['w']*W,appearance['h']*H]
+    raw_center=_center(raw,W,H)
+    wanted=[appearance['x'],1-appearance['y']]
+    sx,sy=target[0]/bw,target[1]/bh
+    angle=-float(appearance['angle'])  # browser clockwise / Fusion counterclockwise
+    _require(all(math.isfinite(v) and 0<v<=5 for v in (sx,sy)),
+             f'unsupported native axis scale {sx},{sy}')
+    # Use the documented default image-centre pivot and calculate translation
+    # in pixel space. Center is image translation, not the glyph pivot.
+    radians=math.radians(angle)
+    dx=(raw_center[0]-.5)*W*sx
+    dy=(raw_center[1]-.5)*H*sy
+    center=[wanted[0]-(dx*math.cos(radians)-dy*math.sin(radians))/W,
+            wanted[1]-(dx*math.sin(radians)+dy*math.cos(radians))/H]
+    xf=flash.safe_call(comp,'AddTool','Transform',-32768,-32768,default=None)
+    _require(xf is not None,'template transform creation failed')
+    _require(flash.connect_tool(text,xf,'Input').get('ok') is True,'template transform input failed')
+    _require(flash.connect_tool(xf,merge,'Foreground').get('ok') is True,'template transform output failed')
+    writes=writer(xf,{'UseSizeAndAspect':0,'Pivot':[.5,.5],'Center':center,'XSize':sx,'YSize':sy,'Angle':angle})
+    evidence={'native_before_lbrt':list(raw),'target_size_px':target,
+              'target_center_normalized_bottom_left':wanted,'native_axis_scales':[sx,sy],
+              'angle_native':angle,'transform_writes':writes['rows'],
+              'verification':'render_pixels_required'}
+    # Transform may concatenate into Merge and its intermediate output may not
+    # expose an evaluated DoD. Record that fact; do not pretend it was measured.
+    try:
+        box=f09._native_text_rect(xf,frame,W,H)
+        evidence['transform_dod_lbrt']=list(box)
+    except (ValueError,TypeError,KeyError) as exc:
+        evidence['transform_dod_unavailable']=f'{type(exc).__name__}: {exc}'
+    return evidence
+
+def _apply_one(item,op,canvas,flash,f09,writer,canary):
+    ordinal=op['ordinal']
+    _require(int(item.GetFusionCompCount() or 0)==1,f'caption {ordinal}: comp identity')
+    comp=item.GetFusionCompByIndex(1)
+    _require(comp is not None,'missing caption comp')
+    text=_one_tool(flash,comp,'TextPlus')
+    merge=_one_tool(flash,comp,'Merge')
+    W,H=canvas['width'],canvas['height']
+    frame=int((comp.GetAttrs() or {}).get('COMPN_RenderStart',0))+(op['end_frame']-op['start_frame'])//2
+    source=flash.read_input(text,'StyledText',frame)
+    _require(source['ok'] and str(source['value'])==op['source_text'],f'caption {ordinal}: text identity {source!r}')
+    a=op['resolved_appearance']
+    changes=op['editor_changes']
+    result={'caption_id':op['caption_id'],'ordinal':ordinal,'source_text':op['source_text'],
+            'resolved_text':op['resolved_text'],'start_frame':op['start_frame'],'end_frame':op['end_frame'],'requested_changes':changes,'native_writes':[]}
+    if a['hidden'] or not op['resolved_text']:
+        _require(item.SetClipEnabled(False) is not False and canary._clip_enabled(item) is False,
+                 f'caption {ordinal}: hide failed')
+        result.update(status='suppressed',clip_enabled=False)
+        return result
+    face=op.get('native_face',a['face'])
+    # Native face changes are resolved only inside the same installed family.
+    # Record the effective face separately from the editor's saved request.
+    result['native_face']=face
+    writes={}
+    if 'text' in changes:writes['StyledText']=op['resolved_text']
+    if {'font','face','bold','italic'} & changes.keys():writes.update(Font=a['font'],Style=face)
+    if 'color' in changes:
+        writes.update({k:int(a['color'][i:i+2],16)/255 for k,i in zip(('Red1','Green1','Blue1'),(1,3,5))})
+    if writes:
+        result['native_writes']=writer(text,writes)['rows']
+    # Preserve the selected real face; never route editor overrides through
+    # an automatic F09 fallback after they have been applied.
+    for k,v in (('Font',a['font']),('Style',face)):
+        read=flash.read_input(text,k,frame)
+        _require(read['ok'] and str(read['value'])==v,f'caption {ordinal}: native {k} mismatch {read!r}')
+    if {'x','y','w','h','angle','text','font','face','bold','italic'} & changes.keys():
+        # Changed effects must not affect the glyph geometry measurement.
+        for n,fields in ((2,{'outline','outlineColor','outlineWidth'}),(3,{'shadow','shadowColor','shadowBlur','shadowX','shadowY'})):
+            if fields & changes.keys():writer(text,{f'Enabled{n}':0.})
+        result['geometry']=_geometry(flash,f09,writer,comp,text,merge,frame,W,H,a)
+    else:
+        result['native_bounds_lbrt']=list(f09._native_text_rect(text,frame,W,H))
+    if EFFECT_KEYS & changes.keys():
+        expected_blend=float(a['opacity']) if 'opacity' in changes else flash.read_input(merge,'Blend',frame).get('value')
+        signature=_snapshot_signature(flash,comp,text,merge,frame)
+        if expected_blend is not None:signature['merge_blend']=expected_blend
+        result['appearance_writes'],result['appearance_errors']=_appearance_effects(comp,text,merge,writer,flash,frame,W,H,a,changes,result.get('geometry'))
+        post=_verify_signature(flash,frame,signature,text,merge)
+        if post:
+            result['deterministic_repairs']=_restore_signature(writer,signature,text,merge)
+            again=_verify_signature(flash,frame,signature,text,merge)
+            if again:
+                result['appearance_errors'].append({'effect':'deterministic_signature','error':f'unexpected native side effect after appearance writes: {again}'})
+            else:
+                result['deterministic_signature_restored']=True
+        else:
+            result['deterministic_signature_restored']=False
+        result['appearance_verification']='native input readback with invariant signature guard; final visual effect size and softness still require render review'
+    result['status']='applied_with_unresolved_appearance' if result.get('appearance_errors') else 'applied'
+    return result
+
+def _layer_plan(template,states,tracks,ops):
+    """Relocate only overlap-connected components with explicit z or new text.
+    Preserve original cross-pattern ordering; compare ties exactly as Canvas.
+    """
+    meta={}
+    for o in template['source_occurrences']:
+        group=(o['pattern_id'],o['occurrence_id'])
+        for i,r in enumerate(o['roles']):
+            for t in r['states']:meta[t['ordinal']]=(group,i)
+    added={o['ordinal']:o for o in ops if o['ordinal'] not in states}
+    for n,o in added.items():meta[n]=((o['pattern_id'],o['occurrence_id']),o['role_index'])
+    all_rows={**states,**added}; by_op={o['ordinal']:o for o in ops}
+    visible={n:r for n,r in all_rows.items() if not r['resolved_appearance']['hidden'] and r['resolved_text']}
+    seeds={n for n,o in by_op.items() if n in visible and (n in added or 'z' in o['editor_changes'])}
+    def overlaps(a,b):return a['start_frame']<b['end_frame'] and b['start_frame']<a['end_frame']
+    result={}; components=[]
+    while seeds:
+        comp={min(seeds)}; todo=list(comp)
+        while todo:
+            n=todo.pop()
+            for m,r in visible.items():
+                if m not in comp and overlaps(visible[n],r):comp.add(m);todo.append(m)
+        seeds-=comp
+        if len(comp)==1 and not (comp & added.keys()):continue
+        parents={n:set() for n in comp}
+        for n in sorted(comp):
+            for m in sorted(comp):
+                if n>=m or not overlaps(visible[n],visible[m]):continue
+                if meta[n][0]==meta[m][0]:
+                    key=lambda k:(visible[k]['resolved_appearance']['z'],meta[k][1],k)
+                    lo,hi=sorted((n,m),key=key)
+                else:
+                    if n in added or m in added:raise RuntimeError('new text overlaps unrelated pattern; choose explicit timing within composition')
+                    lo,hi=sorted((n,m),key=lambda k:(tracks[k],k))
+                parents[hi].add(lo)
+        ranks={}
+        while len(ranks)<len(comp):
+            ready=[n for n in sorted(comp) if n not in ranks and parents[n]<=ranks.keys()]
+            _require(ready,'conflicting layer order across overlapping patterns')
+            for n in ready:ranks[n]=1+max((ranks[m] for m in parents[n]),default=0)
+        # No new carriers needed if all existing overlap relations already match.
+        if not (comp & added.keys()) and all(tracks[m]<tracks[n] for n,ps in parents.items() for m in ps):continue
+        result.update(ranks);components.append(sorted(comp))
+    return result,components
+
+def _new_text(item,op,canvas,flash,f09,writer,canary):
+    comp,_=flash.get_or_create_comp(item)
+    _require(comp is not None,'new caption comp unavailable')
+    out=flash.find_tool(comp,'MediaOut')
+    bg=flash.safe_call(comp,'AddTool','Background',-32768,-32768,default=None)
+    text=flash.safe_call(comp,'AddTool','TextPlus',-32768,-32768,default=None)
+    merge=flash.safe_call(comp,'AddTool','Merge',-32768,-32768,default=None)
+    _require(all(x is not None for x in (out,bg,text,merge)),'new caption tools unavailable')
+    for src,dst,inp in ((bg,merge,'Background'),(text,merge,'Foreground'),(merge,out,'Input')):
+        _require(flash.connect_tool(src,dst,inp).get('ok') is True,'new caption connection failed')
+    writer(bg,{'UseFrameFormatSettings':1,'TopLeftAlpha':0.})
+    a=op['resolved_appearance'];W,H=canvas['width'],canvas['height']
+    writer(text,{'StyledText':op['source_text'],'Font':a['font'],'Style':op.get('native_face',a['face']),
+                 'UseFrameFormatSettings':1,'Center':[.5,.5],'Size':.04,'Enabled1':1.,'Alpha1':1.,'Enabled2':0.,'Enabled3':0.,**_rgb(a['color'],1)})
+    writer(merge,{'Blend':1.,'Size':1.})
+    # A centered measured seed keeps independent axes inside the accepted transform range.
+    frame=int((comp.GetAttrs() or {}).get('COMPN_RenderStart',0))+(op['end_frame']-op['start_frame'])//2
+    bw,bh=_extent(f09._native_text_rect(text,frame,W,H))
+    factor=math.sqrt((a['w']*W/bw)*(a['h']*H/bh))
+    writer(text,{'Size':.04*factor})
+    return _apply_one(item,op,canvas,flash,f09,writer,canary)
+
+def _apply_layers(project,timeline,flash,phase6,f09,canary,template,states,items,ops,folder):
+    tracks={n:flash.item_track_index(timeline,item) for n,item in items.items()}
+    ranks,components=_layer_plan(template,states,tracks,ops)
+    additions={o['ordinal']:o for o in ops if o['ordinal'] not in states}
+    if not ranks:return {'components':[],'moves':[],'added':[]},states
+    pool=project.GetMediaPool();base=int(timeline.GetTrackCount('video'))
+    while int(timeline.GetTrackCount('video'))<base+max(ranks.values()):
+        _require(timeline.AddTrack('video') is True,'new layer track unavailable')
+    folder.mkdir(parents=True,exist_ok=True)
+    created=[];retired=[];moves=[];new_results=[];new_states=dict(states)
+    try:
+        neutral=phase6._neutral_flash_carrier(pool,timeline,max(o['end_frame']-o['start_frame'] for o in additions.values())) if additions else None
+        for n,rank in sorted(ranks.items(),key=lambda x:(x[1],x[0])):
+            original=items.get(n);row=states[n] if n in states else additions[n]
+            carrier=neutral if original is None else {'media_pool_item':original.GetMediaPoolItem(),'source_start':0}
+            _require(carrier and carrier['media_pool_item'] is not None,'missing source carrier')
+            if original is not None:
+                _require(int(original.GetLeftOffset() or 0)==0,'unexpected source carrier trim')
+                path=folder/f'{n:03d}.comp'
+                _require(original.ExportFusionComp(str(path),1) is not False and path.is_file() and path.stat().st_size>0,'caption comp export failed')
+            spec={'name':f'VC_F09_CAP_{n:03d}','start_frame':int(timeline.GetStartFrame())+row['start_frame'],'duration_frames':row['end_frame']-row['start_frame'],'ordinal':n}
+            batch=flash.append_flash_carriers(pool,timeline,carrier,[spec],base+rank)
+            created.extend(item for _,item in batch.get('assigned',[]))
+            _require(batch.get('ok') is True and len(batch['assigned'])==1,'layer carrier append failed')
+            item=batch['assigned'][0][1]
+            if original is not None:
+                imported=item.ImportFusionComp(str(path))
+                _require(imported is not None and int(item.GetFusionCompCount() or 0)==1,'caption comp import failed')
+                oldtext=_one_tool(flash,original.GetFusionCompByIndex(1),'TextPlus');newtext=_one_tool(flash,item.GetFusionCompByIndex(1),'TextPlus')
+                for k in ('StyledText','Font','Style','Size','Center','Red1','Green1','Blue1','Enabled2','Enabled3'):
+                    a,b=flash.read_input(oldtext,k),flash.read_input(newtext,k)
+                    _require(a['ok']==b['ok'] and a.get('value')==b.get('value'),f'layer comp readback mismatch {n}:{k}')
+                oldmerge=_one_tool(flash,original.GetFusionCompByIndex(1),'Merge');newmerge=_one_tool(flash,item.GetFusionCompByIndex(1),'Merge')
+                _require(flash.read_input(oldmerge,'Blend').get('value')==flash.read_input(newmerge,'Blend').get('value'),'layer opacity mismatch')
+                for regid,keys in (('Transform',('UseSizeAndAspect','Center','Pivot','XSize','YSize','Angle')),):
+                    oldtools=[t for t in flash.fusion_tools(original.GetFusionCompByIndex(1)) if flash.fusion_tool_regid(t)==regid]
+                    newtools=[t for t in flash.fusion_tools(item.GetFusionCompByIndex(1)) if flash.fusion_tool_regid(t)==regid]
+                    _require(len(oldtools)==len(newtools),f'layer transform inventory mismatch {n}')
+                    for oldtool,newtool in zip(oldtools,newtools):
+                        for k in keys:_require(flash.read_input(oldtool,k).get('value')==flash.read_input(newtool,k).get('value'),f'layer transform mismatch {n}:{k}')
+                _require(canary._clip_enabled(item)==canary._clip_enabled(original),'layer clip visibility mismatch')
+                retired.append(original);moves.append({'ordinal':n,'old_track':tracks[n],'new_track':base+rank})
+            else:
+                added_result=_new_text(item,row,template['source_canvas'],flash,f09,canary._set_static_style,canary)
+                added_result['physical_track']=base+rank;new_results.append(added_result);new_states[n]=row
+        # All replacements are ready before removing any originals; no ripple.
+        if retired:_require(timeline.DeleteClips(retired,False) is True,'layer originals removal failed')
+    except Exception:
+        if created:timeline.DeleteClips(created,False)
+        raise
+    return {'components':components,'moves':moves,'added':new_results},new_states
+
+
+def run(resolve,context):
+    command=context['command']
+    root=Path(command['payload']['repository_root']).resolve()
+    st=_load('vc_static_template_contract',root/'video_cloner/static_template.py')
+    final=_load('vc_template_final',MODULE_DIR/'vc_final_static.py')
+    phase6=final._load('vc_template_phase6','video_cloner_phase6_textplus_application.py')
+    f09=final._load('vc_template_f09','vc_f09_apply_selected.py')
+    flash=final._load('vc_template_flash','advanced_transition_flash_application_v1.py')
+    canary=final._load('vc_template_canary','oss002_sub008_production_canary.py')
+    path=root/command['template_path']
+    _require(st.sha(path)==command['template_sha256'],'template changed after queue')
+    doc=st.load_template(path)
+    template=doc['static_smart_template']
+    states=_all_states(template)
+    _require(template['source_identity']['fcpxmlSha256']==command['payload']['fcpxml_sha256'],'template XML mismatch')
+    _require(st.sha(root/command['payload']['fcpxml_path'])==command['payload']['fcpxml_sha256'],'compiler changed')
+    _require(st.sha(command['phase6_command']['payload']['proof_source_path'])==doc['source']['sha256'],'source MP4 changed')
+    ops=template['explicit_operations']
+    for op in ops:
+        _require(op['ordinal'] in states and all(op[k]==states[op['ordinal']][k] for k in states[op['ordinal']]),'operation does not match bound source state')
+    partial=command.get('diagnostic_partial_apply') is True
+    ops,deferred=diagnostic_plan(template,command.get('font_inventory',{}))
+    added_ops=[o for o in ops if o['ordinal'] not in states]
+    existing_ops=[o for o in ops if o['ordinal'] in states]
+    if not partial:_require(not deferred,'unresolved native operations')
+    # No new ingestion or HTML selection. Use the exact previous F09 inputs,
+    # fresh project and current accepted native fitting implementation.
+    if command.get('resume_template_from'):
+        resume=command['resume_template_from']
+        prior_path=(root/resume['report_path']).resolve()
+        prior_path.relative_to(root)
+        _require(st.sha(prior_path)==resume['report_sha256'],'prior report changed')
+        result=json.loads(prior_path.read_text(encoding='utf-8-sig'))
+        _require(result.get('run_id')==resume['run_id'] and result.get('failed_stage')=='static_template_native_apply'
+                 and result.get('phase6',{}).get('ok') is True and result.get('static_only') is True
+                 and result.get('applied')==len(states)==result.get('carrier_clips_inserted')
+                 and result.get('derivative_unique_id')==resume['base_uid']
+                 and result.get('derivative_timeline')==resume['base_timeline']
+                 and ((resume.get('reuse_for_new_draft') is True
+                       and result.get('static_template_application',{}).get('source_identity')==template['source_identity']
+                       and result.get('phase6',{}).get('project_name')==command['payload']['expected_project']
+                       and all(result['phase6'].get(k)==command['phase6_command']['payload'].get(k)
+                               for k in ('artifact_set_sha256','textplus_fingerprint','fcpxml_sha256','report_sha256')))
+                      or (resume.get('reuse_for_new_draft') is not True
+                          and result.get('static_template_application',{}).get('template_sha256')==command['template_sha256'])),
+                 'prior automatic application is not the expected complete baseline')
+        manager=resolve.GetProjectManager()
+        project=manager.GetCurrentProject()
+        _require(project is None or not project.IsRenderingInProgress(),'another render in progress')
+        if project is None or project.GetName()!=command['payload']['expected_project']:
+            project=manager.LoadProject(command['payload']['expected_project'])
+        _require(project is not None and project.GetName()==command['payload']['expected_project'],'saved baseline project unavailable')
+        result['ok']=True  # prior Phase6/F09 completed, not template acceptance
+        result['resumed_automatic_run_id']=resume['run_id']
+        result['run_id']=context['run_id']
+    else:
+        inner=copy.deepcopy(command)
+        inner.update(task='VC_FINAL_STATIC_V1',mode='phase6_then_f09_static',module='resolve_workspace/modules/vc_final_static.py')
+        inner['phase6_command']['payload'].pop('proof_ffprobe',None)
+        result=final.run(resolve,{'run_id':context['run_id'],'command':inner})
+    result['static_template_application']={
+        'template_sha256':command['template_sha256'],'source_identity':template['source_identity'],
+        'source_states':len(states),'patterns':len(template['patterns']),
+        'requested_operations':len(ops),'results':[],
+        'unresolved':deferred,'native_verified':False,
+        'diagnostic_partial_apply':partial,'original_requested_operations':len(template['explicit_operations'])+len(template.get('added_operations',[]))}
+    ev=result['static_template_application']
+    if not result.get('ok'):return result
+    try:
+        project=resolve.GetProjectManager().GetCurrentProject()
+        _require(project.GetName()==command['payload']['expected_project'],'template project mismatch')
+        _require(resolve.OpenPage('edit') is not False,'edit page unavailable')
+        matches=[project.GetTimelineByIndex(i) for i in range(1,project.GetTimelineCount()+1)]
+        matches=[t for t in matches if t and t.GetName()==result['derivative_timeline'] and str(t.GetUniqueId())==result['derivative_unique_id']]
+        _require(len(matches)==1,'template F09 derivative not found')
+        source=matches[0]
+        _require(project.SetCurrentTimeline(source) is True,'activate F09 derivative')
+        before=phase6.timeline_snapshot(source)
+        old_map=_carrier_map(source,flash,result,states)
+        ev['base_timeline']=source.GetName()
+        # A saved baseline for a new editor draft must be the same source, not
+        # the previous edited timeline. Compare the actual stored Text+ values,
+        # not a new DoD fitting pass. DoD can fluctuate between live evaluations.
+        resume=command.get('resume_template_from')
+        if resume:
+            fits={v['ordinal']:v for v in result['font_fits']}
+            if resume.get('reuse_for_new_draft') is True:
+                sizes={v['ordinal']:v for v in result['size_fits']}
+                positions={v['ordinal']:v for v in result['position_fits']}
+                ev['saved_baseline_readback']=[]
+                for n,row in sorted(states.items()):
+                    c=old_map[n].GetFusionCompByIndex(1)
+                    text=_one_tool(flash,c,'TextPlus')
+                    frame=int((c.GetAttrs() or {}).get('COMPN_RenderStart',0))+(row['end_frame']-row['start_frame'])//2
+                    reads={k:flash.read_input(text,k,frame) for k in ('StyledText','Font','Style','Size','Center')}
+                    expected={'StyledText':row['source_text'],'Font':fits[n]['effective_font'],
+                              'Style':fits[n]['effective_face'],'Size':sizes[n]['final_fusion_size'],
+                              'Center':positions[n]['final_center']}
+                    for k,v in expected.items():
+                        actual=reads[k].get('value')
+                        if k=='Center' and isinstance(actual,dict):
+                            actual=[actual.get(i,actual.get(str(i))) for i in (1,2)]
+                        if k=='Center' and isinstance(actual,(list,tuple)):actual=actual[:2]
+                        _require(reads[k].get('ok') and _value_equal(actual,v,eps=1e-6),
+                                 f'saved baseline caption {n} {k} mismatch: {actual!r} vs {v!r}')
+                    ev['saved_baseline_readback'].append(n)
+            else:
+                for op in existing_ops:
+                    c=old_map[op['ordinal']].GetFusionCompByIndex(1)
+                    text=_one_tool(flash,c,'TextPlus')
+                    frame=int((c.GetAttrs() or {}).get('COMPN_RenderStart',0))+(op['end_frame']-op['start_frame'])//2
+                    W,H=template['source_canvas']['width'],template['source_canvas']['height']
+                    bounds=f09._native_text_rect(text,frame,W,H)
+                    expected=fits[op['ordinal']]['final_bounds_lbrt']
+                    _require(expected and all(abs(a-b)<=1 for a,b in zip(bounds,expected)),'saved automatic caption geometry changed')
+        if resume and resume.get('reuse_for_new_draft') is True:
+            # Use the established exporters for actual BEFORE from this exact
+            # saved timeline. Keep their temporary duplicate names distinct.
+            contract=phase6.load_phase5_contract(root,Path(command['phase6_command']['payload']['manifest_path']))
+            bc=copy.deepcopy(command)
+            bc['run_id']=context['run_id']+'_baseline'
+            bp=(root/command['report_path']).parent/'baseline_live'
+            bp.mkdir(exist_ok=False)
+            bc['report_path']=str((bp/'bridge_report.json').relative_to(root))
+            bfull={'ok':False,'run_id':bc['run_id']}
+            final._export_proof(resolve,bc,result,contract,bfull)
+            bblack=final._caption_proof_result(resolve,bc,result,contract)
+            ev['pinned_baseline_proof']={'source_run_id':resume['run_id'],
+                                         'full':bfull,'black':bblack}
+            _require(bfull['ok'] and bblack.get('ok'),'saved baseline export failed')
+            _require(project.SetCurrentTimeline(source) is True,'restore saved baseline failed')
+            _require(phase6.timeline_snapshot(source)==before,'saved baseline changed during export')
+        name='VC_STATIC_TEMPLATE_'+context['run_id'][-12:]
+        edited=source.DuplicateTimeline(name)
+        _require(edited is not None and edited.GetName()==name and str(edited.GetUniqueId())!=str(source.GetUniqueId()),'template duplicate failed')
+        _require(project.SetCurrentTimeline(edited) is True,'activate template derivative failed')
+        ev['edited_timeline']=name
+        edited_map=_carrier_map(edited,flash,result,states)
+        # Capture original native caption properties before editing. The
+        # generated automatic timeline is preserved alongside the edit.
+        def signature(item):
+            c=item.GetFusionCompByIndex(1)
+            t=_one_tool(flash,c,'TextPlus')
+            return [flash.read_input(t,k)['value'] for k in ('StyledText','Font','Style','Center','Size','Red1','Green1','Blue1')]
+        original={n:signature(old_map[n]) for n in {o['ordinal'] for o in existing_ops}}
+        for op in existing_ops:
+            ev['active_operation']=op['caption_id']
+            try:
+                row=_apply_one(edited_map[op['ordinal']],op,template['source_canvas'],flash,f09,canary._set_static_style,canary)
+            except Exception as exc:
+                if not partial:raise
+                # The edited derivative is disposable, and may contain a partially
+                # written current operation. Do not claim it was applied. Each
+                # caption is independent; continue the remaining diagnostic edits.
+                ev['results'].append({'caption_id':op['caption_id'],'ordinal':op['ordinal'],
+                    'status':'failed_partial_mutation_possible','requested_changes':op['editor_changes'],
+                    'error':f'{type(exc).__name__}: {exc}','traceback_tail':traceback.format_exc().splitlines()[-8:]})
+                continue
+            ev['results'].append(row)
+        ev.pop('active_operation',None)
+        _require(phase6.timeline_snapshot(source)==before and all(signature(old_map[n])==v for n,v in original.items()),'automatic baseline mutated')
+        final_states=states
+        if len(ev['results'])==len(existing_ops):
+            try:
+                layer,final_states=_apply_layers(project,edited,flash,phase6,f09,canary,template,states,edited_map,ops,(root/command['report_path']).parent/'editor_layer_comps')
+                ev['layer_application']=layer;ev['results']+=layer['added']
+            except Exception as exc:
+                if not partial:raise
+                ev['unresolved'].append({'reason':'native_layer_or_new_caption_failed','error':f'{type(exc).__name__}: {exc}','traceback_tail':traceback.format_exc().splitlines()[-8:]})
+        _carrier_map(edited,flash,result,final_states)
+        _require(phase6.timeline_snapshot(source)==before and all(signature(old_map[n])==v for n,v in original.items()),'automatic baseline mutated after layer application')
+        result['applied']=len(final_states);result['carrier_clips_inserted']=len(final_states)
+        _require(resolve.GetProjectManager().SaveProject() is True,'template project save failed')
+        ev['baseline_untouched']=True
+        for row in ev['results']:
+            for err in row.get('appearance_errors',[]):
+                ev['unresolved'].append({'caption_id':row['caption_id'],'ordinal':row['ordinal'],'reason':'native_effect_not_fully_applied',**err})
+        ev['native_verified']=not any(x.get('geometry',{}).get('verification')=='render_pixels_required' for x in ev['results'])
+        ev['input_readback_verified']=len(ev['results'])==len(ops) and all(r.get('status') in ('applied','suppressed') and not r.get('appearance_errors') for r in ev['results'])
+        if not ev['input_readback_verified'] or any(r.get('appearance_writes') or r.get('appearance_errors') for r in ev['results']):ev['native_verified']=False
+        ev['geometry_verification']='pending_render_pixel_check' if not ev['native_verified'] else 'not_required'
+        ev['complete']=not ev['unresolved'] and len(ev['results'])==len(ops) and all(x.get('status') in ('applied','suppressed') and not x.get('unresolved') for x in ev['results'])
+        result['automatic_derivative_timeline']=result['derivative_timeline']
+        result['automatic_derivative_unique_id']=result['derivative_unique_id']
+        result['derivative_timeline']=name
+        result['derivative_unique_id']=str(edited.GetUniqueId())
+        contract=phase6.load_phase5_contract(root,Path(command['phase6_command']['payload']['manifest_path']))
+        proof={'ok':False,'run_id':context['run_id']}
+        try:final._export_proof(resolve,command,result,contract,proof)
+        except Exception as exc:proof['error']=f'{type(exc).__name__}: {exc}'
+        result['proof_export']=proof
+        result['captions_only_export']=final._caption_proof_result(resolve,command,result,contract)
+        result['ok']=bool(proof['ok'] and result['captions_only_export']['ok'] and ev['complete'])
+        result['failed_stage']=None if result['ok'] else 'static_template_proof_or_pending'
+    except Exception as exc:
+        result['ok']=False
+        result['failed_stage']='static_template_native_apply'
+        ev['error']=f'{type(exc).__name__}: {exc}'
+        ev['traceback_tail']=traceback.format_exc().splitlines()[-12:]
+    return result

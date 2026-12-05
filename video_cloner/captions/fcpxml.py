@@ -508,14 +508,26 @@ def _validate_xml(
     }
 
 
+def _source_canvas(style_data: Mapping[str, object]) -> tuple[int, int]:
+    """Use the analyzed frame's aspect; keep the established 9:16 canvas."""
+    info = style_data.get("video_info")
+    if isinstance(info, Mapping):
+        sw, sh = info.get("width"), info.get("height")
+        if (type(sw) is int and type(sh) is int and sw > 0 and sh > 0):
+            if sw * 1920 == sh * 1080:
+                return 1080, 1920
+            return sw, sh
+    return 1080, 1920
+
+
 def compile_fcpxml(
     generic_path: str | Path,
     output_fcpxml: str | Path | None = None,
     report_path: str | Path | None = None,
     video_path: str | Path | None = None,
     timeline_name: str | None = None,
-    width: int = 1080,
-    height: int = 1920,
+    width: int | None = None,
+    height: int | None = None,
     transition_authority_path: str | Path | None = None,
     transition_run_id: str | None = None,
     caption_style_path: str | Path | None = None,
@@ -541,6 +553,9 @@ def compile_fcpxml(
                 raise FcpxmlCompilationError(f"canonical compiler changed timeline command {index} field {field}")
         if clip.get("source_duration_frames") != command.get("source_duration_frames"):
             raise FcpxmlCompilationError(f"canonical compiler changed timeline command {index} source duration")
+    auto_canvas = width is None and height is None
+    width = 1080 if width is None else width
+    height = 1920 if height is None else height
     if width <= 0 or height <= 0:
         raise FcpxmlCompilationError("FCPXML dimensions must be positive")
     transition_file, transitions, transition_info = _transition_authority(
@@ -566,6 +581,8 @@ def compile_fcpxml(
         source_audio = _source_audio(generic, audio_path)
     if caption_style_path is not None and caption_lifecycle_path is not None:
         caption_style_file, style_data = _read_json(caption_style_path, "caption style")
+        if auto_canvas:
+            width, height = _source_canvas(style_data)
         lifecycle_file, lifecycle = _read_json(caption_lifecycle_path, "caption lifecycle authority")
         try:
             prepared = prepare_textplus_authority(generic, style_data, lifecycle)
@@ -723,8 +740,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-fcpxml")
     parser.add_argument("--report")
     parser.add_argument("--timeline-name")
-    parser.add_argument("--width", type=int, default=1080)
-    parser.add_argument("--height", type=int, default=1920)
+    parser.add_argument("--width", type=int)
+    parser.add_argument("--height", type=int)
     parser.add_argument("--transition-authority")
     parser.add_argument("--transition-run-id")
     parser.add_argument("--caption-style")

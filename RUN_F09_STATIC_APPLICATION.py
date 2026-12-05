@@ -8,14 +8,14 @@ import uuid
 import xml.etree.ElementTree as ET
 
 
-def main():
+def main(argv=None, *, phase6_command=None, source_timeline_name=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('reel')
     parser.add_argument('project')
     parser.add_argument('--fcpxml', type=Path, help='FCPXML of the imported source timeline')
     parser.add_argument('--compiler-report', type=Path, help='Compiler report for this exact FCPXML (default: sibling *_report.json)')
     parser.add_argument('--review-inputs-dir', type=Path, help='Previously reviewed selection and matching Top 3 inputs')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     root = Path.cwd().resolve()
     if not (root / 'AGENTS.md').is_file():
         raise SystemExit('Run from repository root.')
@@ -72,7 +72,7 @@ def main():
         raise SystemExit(f'Incomplete assignment: {counts}')
     print(f"\nReady: {counts['ready']}/{counts['total']}. Owner-confirmed fallback: {counts['owner_confirmed']}.")
     print('Static only: original timeline remains untouched; animation is not applied to the new derivative.')
-    if input('Type APPLY to queue the Resolve task: ').strip().upper() != 'APPLY':
+    if phase6_command is None and source_timeline_name is None and input('Type APPLY to queue the Resolve task: ').strip().upper() != 'APPLY':
         raise SystemExit('Cancelled. Nothing queued.')
     if any(module._sha(v) != hashes[f'{k}_sha256'] for k, v in paths.items()) or module._sha(caption_style) != style_hash:
         raise SystemExit('Inputs changed during review. Restart this command.')
@@ -81,7 +81,7 @@ def main():
     if any(pending.glob('*.json')) or any(running.glob('*.json')):
         raise SystemExit('Existing Bridge job pending/running. Resolve it before queuing this task.')
     run_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ') + '_' + uuid.uuid4().hex
-    source = ET.parse(paths['fcpxml']).find('./library/event/project').get('name')
+    source = source_timeline_name or ET.parse(paths['fcpxml']).find('./library/event/project').get('name')
     if not source:
         raise SystemExit('Source timeline name missing from FCPXML.')
     review = base / 'review/f09_static_apply' / run_id
@@ -96,13 +96,25 @@ def main():
                'report_path': str((review/'bridge_report.json').relative_to(root)),
                'status_path': str((review/'bridge_status.json').relative_to(root)),
                'log_path': str((review/'bridge.log').relative_to(root))}
+    if phase6_command is not None:
+        # The integrated launcher has already obtained explicit HTML approval.
+        # Queue exactly one task; the Bridge runs Phase6 then the unchanged F09.
+        phase6_command = dict(phase6_command, run_id=run_id,
+                              report_path=(review/'phase6'/'report.json').relative_to(root).as_posix())
+        command.update(module='resolve_workspace/modules/vc_final_static.py',
+                       task='VC_FINAL_STATIC_V1', mode='phase6_then_f09_static',
+                       phase6_command=phase6_command,
+                       f09_command=dict(command))
     pending.mkdir(parents=True, exist_ok=True)
     path = pending / f'{run_id}.json'
     tmp = pending / f'.{run_id}.tmp'
     tmp.write_text(json.dumps(command, ensure_ascii=False, indent=2), encoding='utf-8')
     tmp.replace(path)
     print(f'Queued: {path}')
-    print(f'Open Resolve project {args.project}, then Workspace > Scripts > VC_Run_Agent_Task.')
+    if phase6_command is not None and phase6_command['payload'].get('create_project'):
+        print(f'Open Resolve (any project), then Workspace > Scripts > VC_Run_Agent_Task. New project: {args.project}')
+    else:
+        print(f'Open Resolve project {args.project}, then Workspace > Scripts > VC_Run_Agent_Task.')
     print(f'Report: {review / "bridge_report.json"}')
     print(f'New timeline: {payload["derivative_timeline_name"]}')
 

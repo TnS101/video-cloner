@@ -1895,6 +1895,14 @@ def fcpxml_text_style_attrs(style: Dict[str, Any]) -> str:
     if not math.isfinite(font_height_px) or font_height_px <= 0:
         raise ValueError("Basic Title font height must be positive and finite")
     calibrated_units = max(1, round(font_height_px / RESOLVE21_BASIC_TITLE_RENDER_PX_PER_FCPXML_FONT_UNIT))
+    # FCPXML stroke/blur use output-frame units. Scale source-observed
+    # pixel measurements at serialization time, not during collision layout.
+    effect_scale = safe_float(style.get("_source_visual_effect_scale"), 1.0)
+    stroke_px = style["outline_px"]
+    shadow_px = style["shadow_px"]
+    if effect_scale != 1.0:
+        stroke_px = round(float(stroke_px) * effect_scale, 3)
+        shadow_px = round(float(shadow_px) * effect_scale, 3)
     attrs = {
         "font": style["font_name"],
         "fontSize": str(calibrated_units),
@@ -1903,10 +1911,10 @@ def fcpxml_text_style_attrs(style: Dict[str, Any]) -> str:
         "italic": "1" if style.get("italic") else "0",
         "alignment": alignment if alignment in {"left", "center", "right"} else "center",
         "strokeColor": style["outline_fcpxml"],
-        "strokeWidth": str(style["outline_px"]),
+        "strokeWidth": str(stroke_px),
         "shadowColor": style["shadow_fcpxml"],
-        "shadowOffset": str(style["shadow_px"]),
-        "shadowBlurRadius": str(max(0.0, safe_float(style.get("shadow_px"), 2.0))),
+        "shadowOffset": str(shadow_px),
+        "shadowBlurRadius": str(max(0.0, safe_float(shadow_px, 2.0))),
     }
     return " ".join(f'{k}=\"{xml_escape(v)}\"' for k, v in attrs.items())
 
@@ -2062,6 +2070,7 @@ def _layout_caption_titles(
     # Earlier appearing titles retain priority; source-backed visual titles win
     # over transcript fallbacks at identical starts.
     ordered = sorted(cues, key=lambda c: (
+        1 if c.get('semantic_coverage_fallback') else 0,
         safe_int(c.get('start_frame'), 0),
         1 if c.get('timing_authority') == 'transcript_fallback' else 0,
         safe_int(c.get('index'), 0),
@@ -2172,6 +2181,33 @@ def _layout_caption_titles(
             if solutions and scale <= .70:
                 break
         fallback = not solutions
+        if fallback and (
+            cue.get('timing_authority') == 'visual_primary'
+            and cue.get('visual_event_identity') and cue.get('style_evidence_id')
+            and mode.startswith('detected')
+            and isinstance(bbox, (list, tuple)) and len(bbox) == 4
+            and all(isinstance(v, (int, float)) and math.isfinite(v) for v in bbox)
+            and 0 <= bbox[0] < bbox[2] <= 1 and 0 <= bbox[1] < bbox[3] <= 1
+            and padding + glyph_width / 2 <= x0 <= width - padding - glyph_width / 2
+            and padding + glyph_height / 2 <= y0 <= height - padding - glyph_height / 2
+        ):
+            # A source-observed visual layer may genuinely overlap another one.
+            # The last-resort layout search can move it hundreds of pixels,
+            # defeating alignment with the baked-in reference.  Only suppress
+            # that last-resort search when its OWN OCR box is safely visible.
+            if abs(x0-original_x) > .001 or abs(y0-original_y) > .001:
+                st = dict(original)
+                st['anchor'] = {'x': x0/width, 'y': y0/height}
+                title_styles[idx] = st
+                changed = dict(cue)
+                changed['position_mode'] = 'detected_fcpx'
+                adjusted.append(changed)
+            else:
+                adjusted.append(cue)
+            placed.append((start, end, x0, y0,
+                           glyph_width + 2 * stroke + 4,
+                           glyph_height + 2 * stroke + 4, True))
+            continue
         if fallback:
             # Search the edges of occupied boxes when nearby offsets are exhausted.
             for scale in (1., .92, .82, .70, .55, .46, .38):
@@ -2194,10 +2230,58 @@ def _layout_caption_titles(
                             continue
                         cost = abs(x-x0) * 1.15 + abs(y-y0) + (1-scale) * 330
                         solutions.append((round(cost, 4), -scale, abs(y-y0), abs(x-x0), x, y, scale, w, h))
+        fallback_reason = 'nearby_positions_occupied'
         if not solutions:
-            raise ValueError(f"Caption layout has no non-overlapping visible placement at frame {start}: title {idx} ({text!r})")
+            # Overlap is valid in source compositions, and a crowded frame is
+            # not a reason to drop a title or abort the entire compilation.
+            # Only enter this provisional output fallback after the existing
+            # collision-free search has been exhausted.
+            margin = 2 * stroke + 4
+            fit_scale = min(1., (width - 2 * padding - margin) / max(1., glyph_width),
+                            (height - 2 * padding - margin) / max(1., glyph_height))
+            if fit_scale <= 0 or font_px * fit_scale < 1:
+                raise ValueError(f"Caption cannot fit inside frame even at minimum size: title {idx} ({text!r})")
+            observed_anchor = (
+                cue.get('timing_authority') == 'visual_primary'
+                and cue.get('visual_event_identity') and cue.get('style_evidence_id')
+                and mode.startswith('detected')
+                and isinstance(bbox, (list, tuple)) and len(bbox) == 4
+                and all(isinstance(v, (int, float)) and math.isfinite(v) for v in bbox)
+                and 0 <= bbox[0] < bbox[2] <= 1 and 0 <= bbox[1] < bbox[3] <= 1
+            )
+            # Preserve the measured anchor and largest fitting size for an
+            # observed visual owner. Otherwise prefer readable sizes and reuse
+            # occupied-box edges, allowing residual overlap rather than forcing
+            # extreme shrinking or deleting the caption.
+            scales = (fit_scale,) if observed_anchor else tuple(sorted({min(fit_scale, v) for v in (1., .92, .82, .70)}, reverse=True))
+            for scale in scales:
+                w, h = glyph_width * scale + margin, glyph_height * scale + margin
+                safe_x = min(max(x0, padding + w/2), width - padding - w/2)
+                safe_y = min(max(y0, padding + h/2), height - padding - h/2)
+                xs, ys = [safe_x], [safe_y]
+                if not observed_anchor:
+                    xs.extend((padding + w/2, width - padding - w/2))
+                    ys.extend((padding + h/2, height - padding - h/2))
+                    for _, _, px, py, pw, ph, _ in active:
+                        xs.extend((px - (w+pw)/2 - padding, px + (w+pw)/2 + padding))
+                        ys.extend((py - (h+ph)/2 - padding, py + (h+ph)/2 + padding))
+                for y in ys:
+                    if y - h/2 < padding - 1e-6 or y + h/2 > height - padding + 1e-6:
+                        continue
+                    for x in xs:
+                        if x - w/2 < padding - 1e-6 or x + w/2 > width - padding + 1e-6:
+                            continue
+                        overlap = sum(
+                            max(0., min(x+w/2, px+pw/2) - max(x-w/2, px-pw/2))
+                            * max(0., min(y+h/2, py+ph/2) - max(y-h/2, py-ph/2))
+                            for _, _, px, py, pw, ph, _ in active
+                        ) / max(1., w*h)
+                        cost = abs(x-x0) * 1.15 + abs(y-y0) + (1-scale) * 330 + overlap * 330
+                        solutions.append((round(cost, 4), -scale, abs(y-y0), abs(x-x0), x, y, scale, w, h))
+            fallback_reason = 'nonoverlap_exhausted_provisional'
         _, _, _, _, x, y, scale, w, h = min(solutions)
-        if abs(x-original_x) > 0.001 or abs(y-original_y) > 0.001 or scale < .999:
+        if (abs(x-original_x) > 0.001 or abs(y-original_y) > 0.001 or scale < .999
+                or fallback_reason == 'nonoverlap_exhausted_provisional'):
             st = dict(original)
             st['font_size_px'] = max(1, round(font_px * scale))
             st['anchor'] = {'x': x/width, 'y': y/height}
@@ -2205,7 +2289,7 @@ def _layout_caption_titles(
             changed = dict(cue)
             changed['position_mode'] = 'detected_fcpx'
             if fallback:
-                changed['layout_fallback'] = {'reason': 'nearby_positions_occupied', 'scale': scale,
+                changed['layout_fallback'] = {'reason': fallback_reason, 'scale': scale,
                                               'shift_px': [round(x-x0, 2), round(y-y0, 2)]}
             adjusted.append(changed)
         else:

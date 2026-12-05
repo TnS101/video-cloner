@@ -175,9 +175,69 @@ def compile_caption_animation_recipes(
     return recipes, {name: count for name, count in unresolved.items() if count}
 
 
+def select_animation_preview(
+    dna: Mapping[str, Any], recipes: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Keep only measured recipes supported by the matching DNA visual member."""
+    members: dict[str, Mapping[str, Any]] = {}
+    conflicting: set[str] = set()
+    compositions = ((dna.get("captions") or {}).get("compositions") or {}).get("compositions") or []
+    for composition in compositions:
+        for member in composition.get("members") or []:
+            identity = str(member.get("visual_identity") or "")
+            if not identity:
+                continue
+            if identity in members and members[identity] != member:
+                conflicting.add(identity)
+            else:
+                members[identity] = member
+
+    selected: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for recipe in recipes:
+        identity = str((recipe.get("provenance") or {}).get("visual_event_identity") or "")
+        member = members.get(identity)
+        reason = None
+        if not identity or identity in conflicting or member is None:
+            reason = "missing_or_ambiguous_visual_identity"
+        elif (member.get("accepted_animation") or {}).get("event_id") != (recipe.get("provenance") or {}).get("localization_event_id"):
+            reason = "source_event_provenance_mismatch"
+        elif (member.get("visibility") or {}).get("timeline_frame_window") != [
+            recipe["start_frame"], recipe["start_frame"] + recipe["duration"]
+        ]:
+            reason = "source_timing_mismatch"
+        else:
+            evidence = member.get("animation_candidates") or {}
+            candidates = evidence.get("candidates") or []
+            top = candidates[0] if evidence.get("status") == "ranked_hypotheses" and candidates else {}
+            family = top.get("family")
+            channels = recipe.get("channels") or {}
+            if family == "translation_slide" and set(channels) == {"position"}:
+                edges = (evidence.get("observed_features") or {}).get("edge_displacement_normalized") or []
+                if len(edges) != 4 or any(a * b <= 0 for a, b in ((edges[0], edges[2]), (edges[1], edges[3])) if abs(a) + abs(b) > 0.01):
+                    reason = "source_edges_do_not_support_translation"
+            elif family == "scale_pop" and set(channels) == {"scale"}:
+                features = evidence.get("observed_features") or {}
+                width, height = features.get("width_change_ratio"), features.get("height_change_ratio")
+                values = [float(key["value"][0]) for key in channels["scale"]]
+                if width is None or height is None or float(width) * float(height) <= 0 or max(values) - min(values) < 0.1:
+                    reason = "source_size_change_not_visible_or_compatible"
+            else:
+                reason = "candidate_family_has_no_matching_executable_channel"
+            if not reason and top.get("contradicting_evidence"):
+                reason = "candidate_has_contradicting_source_evidence"
+        if reason:
+            skipped.append({"caption_id": recipe["caption_id"], "visual_identity": identity,
+                            "start_frame": recipe["start_frame"], "reason": reason})
+        else:
+            selected.append(dict(recipe))
+    return selected, skipped
+
+
 def application_plan(
     dna: Mapping[str, Any], compiler_report: Mapping[str, Any], xml: Mapping[str, Any],
     style: Mapping[str, Any] | None = None, caption_contract: Sequence[Mapping[str, Any]] = (),
+    animation_preview: bool = False,
 ) -> dict[str, Any]:
     captions = dna.get("captions") if isinstance(dna.get("captions"), Mapping) else {}
     compositions = captions.get("compositions") if isinstance(captions.get("compositions"), Mapping) else {}
@@ -195,6 +255,10 @@ def application_plan(
         or 24.0
     )
     animation_recipes, animation_unresolved = compile_caption_animation_recipes(style or {}, caption_contract, fps)
+    original_recipe_count = len(animation_recipes)
+    preview_skipped: list[dict[str, Any]] = []
+    if animation_preview:
+        animation_recipes, preview_skipped = select_animation_preview(dna, animation_recipes)
     transitions = dna.get("transitions") if isinstance(dna.get("transitions"), Mapping) else {}
     transition_rows = transitions.get("transitions") if isinstance(transitions.get("transitions"), list) else []
     occlusion = dna.get("occlusion_and_masks") if isinstance(dna.get("occlusion_and_masks"), Mapping) else {}
@@ -277,6 +341,12 @@ def application_plan(
             "recipes": animation_recipes,
             "unresolved": animation_unresolved,
             "reason": None if animation_recipes else "no unambiguous source-observed animation maps to an emitted title",
+            **({"preview": {"status": "preview_only", "original_executable_recipe_count": original_recipe_count,
+                            "selected_recipe_count": len(animation_recipes), "skipped": preview_skipped,
+                            "selected": [{"caption_id": row["caption_id"],
+                                          "visual_identity": row["provenance"]["visual_event_identity"],
+                                          "frame_window": [row["start_frame"], row["start_frame"] + row["duration"]],
+                                          "channels": sorted(row["channels"])} for row in animation_recipes]}} if animation_preview else {}),
         },
         "native_transitions": {
             "disposition": "apply" if native_transition_recipes or flash_recipes else ("unresolved" if transition_rows else "not_applicable"),
@@ -318,6 +388,7 @@ def build_package(
     compiler_report_path: Path,
     target: str,
     editing_dna: Path | None = None,
+    animation_preview: bool = False,
 ) -> tuple[Path, dict[str, Any]]:
     root = root.resolve()
     generic, proxy, style, audio, fcpxml, compiler_report_path = (
@@ -332,6 +403,8 @@ def build_package(
     compiler_report = read_json(compiler_report_path, "compiler_report")
     dna_path = inside(root, editing_dna, "editing_dna") if editing_dna else None
     dna = read_json(dna_path, "editing_dna") if dna_path else None
+    if animation_preview and dna is None:
+        raise ValueError("animation_preview_requires_editing_dna")
     if generic_value.get("success") is not True or generic_value.get("schema") != "generic_edit_commands":
         raise ValueError("generic_contract")
     if dna is not None and (dna.get("schema") != "video_cloner.editing_dna" or dna.get("video_id") != generic_value.get("video_id")):
@@ -379,11 +452,11 @@ def build_package(
             if (
                 not isinstance(cue, Mapping) or not cue.get("id")
                 or cue.get("text") != title["text"]
-                or int(cue.get("start_frame") or -1) != title["timeline_start"]
+                or int(cue.get("start_frame") if cue.get("start_frame") is not None else -1) != title["timeline_start"]
                 or int(cue.get("end_frame") or -1) != title["timeline_start"] + title["duration"]
                 or int(cue.get("lane") or 0) != title["lane"]
             ):
-                raise ValueError("caption_execution_authority")
+                raise ValueError(f"caption_execution_authority: execution={cue!r}; fcpxml={title!r}")
             caption_pairs.append((str(cue["id"]), title, cue))
     else:
         caption_pairs = []
@@ -449,7 +522,7 @@ def build_package(
         "schema": "video_cloner.standalone_phase5_manifest.v1", "version": 1,
         "video_id": generic_value.get("video_id"),
         "artifact_set_contract": "unified_editing_dna_application_v2" if dna is not None else "offline_fcpxml_only_no_resolve",
-        "application_plan": application_plan(dna, compiler_report, xml, style_value, caption_contract) if dna is not None else {},
+        "application_plan": application_plan(dna, compiler_report, xml, style_value, caption_contract, animation_preview) if dna is not None else {},
         "available_assets": {
             "occlusion_masks": ((dna.get("occlusion_and_masks") or {}).get("mask_assets") or {}) if dna is not None else {},
             "caption_animation_recipes": ((dna.get("captions") or {}).get("animation") or {}) if dna is not None else {},
@@ -499,7 +572,8 @@ def publish(
             "repository_root": str(root), "manifest_path": str(manifest_path), "selected_node": NODE,
             "artifact_set_sha256": contract["artifact_set_sha256"], "textplus_fingerprint": contract["textplus_fingerprint"],
             "fcpxml_sha256": contract["fcpxml_sha256"], "report_sha256": contract["report_sha256"],
-            "expected_project": project, "target_timeline_name": target, "require_target_absent": False,
+            "expected_project": project, "target_timeline_name": target,
+            "require_target_absent": bool((contract.get("application_plan") or {}).get("caption_animations", {}).get("preview")),
             "import_permitted": True, "replace_existing_timeline": False, "save_project": True,
             "delete_permitted": False, "relink_permitted": False, "metadata_controller_permitted": False,
         },
@@ -526,12 +600,13 @@ def main() -> int:
     parser.add_argument("--fcpxml", type=Path, required=True)
     parser.add_argument("--compiler-report", type=Path, required=True)
     parser.add_argument("--editing-dna", type=Path)
+    parser.add_argument("--animation-preview", action="store_true")
     parser.add_argument("--project", required=True)
     parser.add_argument("--target-timeline", required=True)
     args = parser.parse_args()
     root = args.root.resolve()
     try:
-        manifest, contract = build_package(root, args.generic, args.proxy, args.caption_style, args.audio, args.fcpxml, args.compiler_report, args.target_timeline, args.editing_dna)
+        manifest, contract = build_package(root, args.generic, args.proxy, args.caption_style, args.audio, args.fcpxml, args.compiler_report, args.target_timeline, args.editing_dna, args.animation_preview)
         receipt = publish(root, manifest, contract, args.project, args.target_timeline)
     except Exception as exc:
         print(f"FAIL: {type(exc).__name__}: {exc}")

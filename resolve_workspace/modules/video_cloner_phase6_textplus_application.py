@@ -1593,5 +1593,8 @@ def run(resolve: Any, context: dict[str, Any]) -> dict[str, Any]:
         result["last_verified_step"] = last_verified_step
         result["failed_layer"] = current_layer
     if result.get("ok") is True:
-        result["f09_caption_top3"] = _f09_after_successful_phase6(resolve, root, payload, run_id, contract)
+        if payload.get("f09_preselected") is True:
+            result["f09_caption_top3"] = {"status": "preselected", "reason": "F09 review completed before combined Bridge job"}
+        else:
+            result["f09_caption_top3"] = _f09_after_successful_phase6(resolve, root, payload, run_id, contract)
     return result

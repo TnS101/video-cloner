@@ -52,6 +52,7 @@ from __future__ import annotations
 import argparse
 import csv
 import html
+import hashlib
 import json
 import math
 import os
@@ -64,7 +65,8 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
-ANALYSIS_VERSION = "caption_occlusion_v1_9_classification_promotion_cue_reconciliation"
+ANALYSIS_VERSION = "caption_occlusion_v1_11_scene_aware_temporal_mask"
+TEMPORAL_LAYER_BASIS = "consecutive_stable_same_shot_frames_existing_strict_layer_classifier"
 SCHEMA = "video_cloner_caption_occlusion"
 SCHEMA_VERSION = "1.5"
 
@@ -2246,7 +2248,8 @@ def score_sample(frame: np.ndarray, fg_mask: np.ndarray, bbox: List[int], event:
 
 
 def classify_event_occlusion(samples: List[Dict[str, Any]], occlusion_threshold: float, mask_overlap_threshold: float) -> Dict[str, Any]:
-    valid = [sample for sample in samples if isinstance(sample, dict) and sample.get("ok")]
+    valid = [sample for sample in samples if isinstance(sample, dict) and sample.get("ok")
+             and not sample.get("layer_evidence_excluded")]
     if not valid:
         return {
             "detected": False,
@@ -2255,7 +2258,9 @@ def classify_event_occlusion(samples: List[Dict[str, Any]], occlusion_threshold:
             "label": "none",
             "layer_order": "unknown",
             "review_required": True,
-            "reason": "no_valid_samples",
+            "reason": ("transition_frames_only" if any(
+                sample.get("layer_evidence_excluded") for sample in samples if isinstance(sample, dict)
+            ) else "no_valid_samples"),
         }
 
     scores = [safe_float(sample.get("occlusion_score"), 0.0) for sample in valid]
@@ -2367,8 +2372,11 @@ def classify_event_occlusion(samples: List[Dict[str, Any]], occlusion_threshold:
     # This rejects event sub_0079 ("the"), where only ~8-10% of the bbox touches
     # the person and no detected caption glyph pixels collide with the silhouette.
     material_behind_overlap = bool(max_exact >= 0.15 and med_exact >= 0.12)
+    # Votes from different shots do not prove a single layer state.
+    sample_shots = {sample.get("layer_shot_index") for sample in valid}
     strong_behind = bool(
-        meaningful_overlap
+        len(sample_shots) == 1
+        and meaningful_overlap
         and persistent_overlap
         and material_behind_overlap
         and reliable_count >= 2
@@ -2581,6 +2589,49 @@ def event_frame_range(event: Dict[str, Any], fps: float, frame_count: int) -> Tu
     return start_frame, end_frame_exclusive
 
 
+def load_layer_scene_context(shots_path: str, transitions_path: str, fps: float, frame_count: int) -> Tuple[List[int], set]:
+    """Use existing source-frame cuts and measured transition windows, not caption motion guesses."""
+    shots = load_json(shots_path)
+    transitions = load_json(transitions_path)
+    if (not isinstance(shots, list) or not shots or not isinstance(transitions, dict)
+            or transitions.get("ok") is not True
+            or abs(safe_float(transitions.get("fps")) - fps) > 1e-4
+            or transitions.get("frame_count") != frame_count):
+        raise ValueError("occlusion scene input timebase is unverified")
+    shot_by_frame: List[int] = []
+    for i, shot in enumerate(shots):
+        a, b = shot.get("start_frame"), shot.get("end_frame")
+        if type(a) is not int or type(b) is not int or a != len(shot_by_frame) or not a < b <= frame_count:
+            raise ValueError("occlusion source shot ranges are not contiguous")
+        shot_by_frame.extend([i] * (b - a))
+    if len(shot_by_frame) != frame_count:
+        raise ValueError("occlusion source shots do not cover the video")
+    cut_frames = {shot["start_frame"] for shot in shots[1:]}
+    transition_frames = set()
+    for transition in transitions.get("transitions", []):
+        cut = transition.get("cut_frame")
+        if cut not in cut_frames:
+            raise ValueError("occlusion transition does not match a source cut")
+        # A hard cut (or an unmeasured candidate) breaks vote continuity but
+        # does not invalidate frames throughout an invented transition window.
+        if transition.get("confidence") not in {"high", "medium"}:
+            continue
+        outgoing = safe_int(transition.get("outgoing_frames"))
+        incoming = safe_int(transition.get("incoming_frames"))
+        if outgoing < 0 or incoming < 0 or outgoing + incoming != safe_int(transition.get("duration_frames")):
+            raise ValueError("occlusion transition window is inconsistent")
+        transition_frames.update(range(max(0, cut - outgoing), min(frame_count, cut + incoming)))
+    return shot_by_frame, transition_frames
+
+
+def mark_layer_sample(sample: Dict[str, Any], args: argparse.Namespace, frame_idx: int) -> None:
+    shot_by_frame = getattr(args, "_layer_shot_by_frame", None)
+    if shot_by_frame is not None:
+        sample["layer_shot_index"] = shot_by_frame[frame_idx]
+        if frame_idx in args._layer_transition_frames:
+            sample["layer_evidence_excluded"] = "source_transition_window"
+
+
 def write_mask_png(path: Path, mask: np.ndarray) -> bool:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -2651,6 +2702,9 @@ def export_event_mask_assets(
     files: List[str] = []
     backend_counts: Dict[str, int] = {}
     previous_pos = cap.get(cv2.CAP_PROP_POS_FRAMES)
+    behind_frames = set()
+    previous_score = None
+    previous_frame = None
 
     try:
         for frame_idx in range(start_frame, end_frame_exclusive):
@@ -2681,6 +2735,20 @@ def export_event_mask_assets(
             if fg_mask.shape[:2] != (frame_h, frame_w):
                 fg_mask = cv2.resize(fg_mask.astype(np.uint8), (frame_w, frame_h), interpolation=cv2.INTER_NEAREST)
 
+            # A complete segmentation asset is not a layer-order decision.
+            # Reuse the existing strict classifier on consecutive decoded frames;
+            # no interpolation of a behind decision over front/unknown frames.
+            sample = score_sample(frame, fg_mask, event["bbox"], event)
+            sample["ok"] = True
+            mark_layer_sample(sample, args, frame_idx)
+            if (previous_frame == frame_idx - 1 and previous_score is not None
+                    and classify_event_occlusion(
+                        [previous_score, sample], args.occlusion_threshold,
+                        args.mask_overlap_threshold
+                    ).get("layer_order") == "foreground_over_text"):
+                behind_frames.update((previous_frame, frame_idx))
+            previous_score, previous_frame = sample, frame_idx
+
             mask_path = event_dir / f"mask_{frame_idx:06d}.png"
             if not write_mask_png(mask_path, fg_mask):
                 result["errors"].append(f"mask_write_failed:{frame_idx}")
@@ -2709,6 +2777,10 @@ def export_event_mask_assets(
     result["frame_count_written"] = len(files)
     result["complete"] = len(files) == expected_count and not result["errors"]
     result["backend_counts"] = backend_counts
+    result["foreground_over_text_frames"] = sorted(behind_frames) if result["complete"] else []
+    result["temporal_layer_basis"] = (TEMPORAL_LAYER_BASIS
+        if getattr(args, "_layer_shot_by_frame", None) is not None
+        else "consecutive_decoded_frames_existing_strict_layer_classifier")
     result["files_sample"] = files[:3] + (files[-2:] if len(files) > 3 else [])
     result["first_file"] = files[0] if files else None
     result["last_file"] = files[-1] if files else None
@@ -2765,21 +2837,31 @@ def analyze_event(
             "reason": "missing_bbox",
         }
 
-    sample_times = sample_times_for_window(
-        start=safe_float(event.get("start"), 0.0),
-        end=safe_float(event.get("end"), 0.0),
-        mid=safe_float(event.get("mid"), 0.0),
-        samples=max(1, int(args.samples_per_event)),
-        sample_window_sec=safe_float(args.sample_window_sec, 0.22),
-        duration=video_duration,
-    )
+    # Sample the observed window, not just its middle. Decode distinct source
+    # frames; two timestamps that resolve to one frame are not two votes.
+    start_frame, end_frame = event_frame_range(event, fps, frame_count)
+    all_indices = list(range(start_frame, end_frame))
+    transition_frames = getattr(args, "_layer_transition_frames", set())
+    # Spend the existing sample budget on stable source frames when possible.
+    # For an all-transition event keep diagnostic samples, but no layer votes.
+    eligible = [i for i in all_indices if i not in transition_frames] or all_indices
+    sample_count = min(max(1, int(args.samples_per_event)), len(eligible))
+    if eligible == all_indices:
+        sample_indices = ([int((start_frame + end_frame - 1) // 2)] if sample_count == 1 else
+                          sorted({int(round(v)) for v in np.linspace(start_frame, end_frame - 1, sample_count)}))
+    else:
+        sample_indices = ([eligible[(len(eligible) - 1) // 2]] if sample_count == 1 else
+                          [eligible[int(round(v))] for v in np.linspace(0, len(eligible) - 1, sample_count)])
+    sample_times = [i / fps for i in sample_indices]
 
     sample_results: List[Dict[str, Any]] = []
     backend_counts: Dict[str, int] = {}
     debug_paths: List[str] = []
 
-    for sample_idx, ts in enumerate(sample_times, start=1):
-        ok, frame, ts_used = read_frame_at(cap, ts, video_duration)
+    for sample_idx, frame_idx in enumerate(sample_indices, start=1):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+        ok, frame = cap.read()
+        ts = ts_used = frame_idx / fps
         if not ok or frame is None:
             sample_results.append({"timestamp": ts, "ok": False, "reason": "frame_read_failed"})
             continue
@@ -2789,9 +2871,11 @@ def analyze_event(
         sample_result = score_sample(frame, fg_mask, bbox, event)
         sample_result.update({
             "timestamp": round(float(ts_used), 4),
+            "source_frame_index": frame_idx,
             "ok": True,
             "segmentation": seg_info,
         })
+        mark_layer_sample(sample_result, args, frame_idx)
         if args.write_debug_frames:
             written_so_far = int(getattr(args, "_debug_frames_written", 0))
             debug_budget = max(0, int(getattr(args, "debug_max_frames", 80)))
@@ -2833,8 +2917,13 @@ def analyze_event(
     )
 
     mask_asset: Optional[Dict[str, Any]] = None
+    temporal_candidate = (
+        not excluded_from_editor and cue_id_valid
+        and occlusion.get("strict_behind_signal_vote_count", 0) > 0
+    )
     should_export_mask = bool(args.write_mask_assets) and (
-        bool(occlusion.get("needs_foreground_mask")) or not bool(args.mask_assets_only_needed)
+        bool(occlusion.get("needs_foreground_mask")) or temporal_candidate
+        or not bool(args.mask_assets_only_needed)
     )
     if should_export_mask:
         mask_asset = export_event_mask_assets(
@@ -2854,6 +2943,7 @@ def analyze_event(
         "id": event.get("id") or f"occlusion_event_{event_index:04d}",
         "source": event.get("source"),
         "caption_event_id": event.get("caption_event_id"),
+        "visual_event_identity": (event.get("style") or {}).get("visual_event_identity"),
         "cue_id": event.get("cue_id"),
         "original_cue_id": event.get("original_cue_id"),
         "cue_mapping": event.get("cue_mapping"),
@@ -3352,6 +3442,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--video", required=True, help="Video used for segmentation/mask export. May be a proxy; caption boxes are reconciled through normalized coordinates.")
     p.add_argument("--caption-style", required=True, help="Path to *_caption_style.json from detect_caption_style.py")
     p.add_argument("--transcript", default=None, help="Optional transcript JSON path. Recommended for inferred OCR-missed caption windows.")
+    p.add_argument("--shots", default=None, help="Existing source shot analysis for layer vote continuity")
+    p.add_argument("--transitions", default=None, help="Existing source transition analysis for excluding unreliable layer evidence")
     p.add_argument("--output", required=True, help="Output *_caption_occlusion.json path")
     p.add_argument("--debug-dir", default=None, help="Debug frame directory")
     p.add_argument("--write-mask-assets", type=str2bool, default=False, help="Export full-frame per-frame foreground alpha-mask PNG sequences")
@@ -3369,7 +3461,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--enable-grabcut-fallback", type=str2bool, default=False, help="Allow CPU-heavy GrabCut fallback in auto_gpu/paddle modes")
     p.add_argument("--require-paddle-gpu", type=str2bool, default=False, help="Fail fast if Paddle humanseg cannot initialize on GPU")
     p.add_argument("--samples-per-event", type=int, default=5, help="Adjacent samples per caption event. Recommended 3-7.")
-    p.add_argument("--sample-window-sec", type=float, default=0.22, help="Local time window around each cue mid for adjacent sampling")
+    p.add_argument("--sample-window-sec", type=float, default=0.22, help="Legacy compatible option; temporal sampling now covers the observed event window")
     p.add_argument("--max-events", type=int, default=0, help="Limit analyzed events. 0 = no limit")
     p.add_argument("--include-inferred-transcript-cues", type=str2bool, default=True, help="Create estimated caption windows for transcript cues that OCR/style events missed")
     p.add_argument("--include-word-inferred-cues", type=str2bool, default=False, help="Also infer occlusion windows from word-level transcript cues. Default false prevents huge CPU runs.")
@@ -3404,6 +3496,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             "video": args.video,
             "caption_style": args.caption_style,
             "transcript": args.transcript,
+            "shots": args.shots,
+            "transitions": args.transitions,
             "output": args.output,
             "debug_dir": args.debug_dir,
             "mask_output_dir": args.mask_output_dir,
@@ -3462,6 +3556,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         if frame_w <= 0 or frame_h <= 0 or duration <= 0:
             raise RuntimeError("Invalid video info; width/height/duration are required.")
 
+        if bool(args.shots) != bool(args.transitions):
+            raise ValueError("provide both --shots and --transitions for scene-aware occlusion")
+        if args.shots and args.transitions:
+            args._layer_shot_by_frame, args._layer_transition_frames = load_layer_scene_context(
+                args.shots, args.transitions, fps, safe_int(video_info.get("frame_count")))
+            report["inputs"]["shots_sha256"] = hashlib.sha256(Path(args.shots).read_bytes()).hexdigest()
+            report["inputs"]["transitions_sha256"] = hashlib.sha256(Path(args.transitions).read_bytes()).hexdigest()
+            report["transition_frames_excluded_from_layer_evidence"] = sorted(args._layer_transition_frames)
+
+        with open(video_path, "rb") as source_stream:
+            digest = hashlib.sha256()
+            for block in iter(lambda: source_stream.read(1024 * 1024), b""):
+                digest.update(block)
+            report["inputs"]["video_sha256"] = digest.hexdigest()
+        report["inputs"]["caption_style_sha256"] = hashlib.sha256(Path(args.caption_style).read_bytes()).hexdigest()
         caption_style = load_json(args.caption_style)
         transcript = load_json(args.transcript) if args.transcript and os.path.exists(args.transcript) else {}
         transcript_cues = extract_transcript_cues(transcript) if transcript else []

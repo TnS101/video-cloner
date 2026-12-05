@@ -41,7 +41,7 @@ except Exception as exc:
     )
 
 
-VERSION = "caption_font_detector_v1_0_20_visual_group_assignment"
+VERSION = "caption_font_detector_v1_0_22_adaptive_visual_groups"
 FONT_EXTENSIONS = {".ttf", ".otf", ".ttc", ".otc"}
 WINDOWS_FONT_ROOTS = {
     str(Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts").lower(),
@@ -272,125 +272,294 @@ def restrict_to_compiled_caption_evidence(style_report: Dict[str, Any], style_pa
         raise ValueError("font_review_requires_compiled_caption_authority")
     def compact(text):
         return "".join(str(text or "").split()).replace("’", "'")
+    def without_internal_punctuation(text):
+        return re.sub(r"(?<=\w)[.,:;!?]+(?=\w)", "", compact(text))
     windows = defaultdict(list)
     for row in execution:
         identity = row.get("visual_event_identity")
         if identity:
-            windows[identity].append((compact(row["text"]), row["start_frame"]/fps, row["end_frame"]/fps))
+            windows[identity].append((row["text"], row["start_frame"]/fps, row["end_frame"]/fps))
     source_events = style_report.get("caption_style_events") or style_report.get("style_events") or []
     events = []
+    normalized_reads = 0
+    title_evidence = []
     for event in source_events:
         spans = windows.get(event.get("visual_event_identity")) or []
         if not spans:
             continue
-        observations = [o for o in event.get("observations") or []
-                        if o.get("timestamp") is not None
-                        and any(compact(o.get("text")) == text and start <= float(o["timestamp"]) < end
-                                for text,start,end in spans)]
+        observations = []
+        for display, start, end in spans:
+            window = [o for o in event.get("observations") or []
+                      if o.get("timestamp") is not None and start <= float(o["timestamp"]) < end]
+            # Compiler output already owns the display text. A separator repair
+            # may share the same crop only with corroborated whole-region reads.
+            corroborated = {o["timestamp"] for o in window
+                            if o.get("observation_provenance") == "accepted_direct"
+                            and compact(o.get("text")) == compact(display)}
+            for o in window:
+                raw = str(o.get("text") or "")
+                exact = compact(raw) == compact(display)
+                separator = (len(corroborated) >= 2 and len(display.split()) > 1
+                             and without_internal_punctuation(raw) == compact(display))
+                if exact or separator:
+                    observations.append({**o, "text": display, "raw_ocr_text": raw})
+                    normalized_reads += raw != display
         if observations:
+            # Parent refinement was already accepted by the existing OCR ownership gate.
+            # Only repeated exact observations can contribute when direct reads are absent.
+            refined = defaultdict(set)
+            for o in observations:
+                if o.get("observation_provenance") == "accepted_refined":
+                    refined[o["text"]].add(o["timestamp"])
+            observations = [{**o, "f09_repeated_refined_evidence": True}
+                            if o.get("observation_provenance") == "accepted_refined" and len(refined[o["text"]]) >= 2 else o
+                            for o in observations]
             events.append({**event, "observations": observations})
+    for row in execution:
+        start, end = row["start_frame"]/fps, row["end_frame"]/fps
+        eids = [e["event_id"] for e in events if e.get("visual_event_identity") == row.get("visual_event_identity")
+                and row.get("visual_event_identity") and any(o["text"] == row["text"] and start <= float(o["timestamp"]) < end
+                                                            for o in e["observations"])]
+        title_evidence.append({"start_frame": row["start_frame"], "end_frame": row["end_frame"],
+                               "lane": row["lane"], "text": row["text"], "visual_event_identity": row.get("visual_event_identity"),
+                               "event_ids": eids})
     evidence = {"basis": "final_compiler_visual_identity_and_visible_text_window",
                 "compiler_report_sha256": hashlib.sha256(compiler_path.read_bytes()).hexdigest(),
                 "fcpxml_sha256": report["output"]["sha256"],
                 "source_event_count": len(source_events), "eligible_event_count": len(events),
-                "excluded_event_count": len(source_events)-len(events)}
+                "excluded_event_count": len(source_events)-len(events),
+                "normalized_display_observation_count": normalized_reads,
+                "title_evidence": title_evidence}
     return {**style_report, "caption_style_events": events, "style_events": events}, evidence
 
 
 
-def refine_compiled_style_groups(source: Dict[str, Any], eligible: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """Keep the existing small profile budget, but group F09 font evidence by
-    visual identity and measured style, not first-frame bucket/confidence.
+def _glyph_stem_slant(mask):
+    """Repeated near-vertical glyph edges, not a font identity classifier.
 
-    This is a coarse review grouping, not a font identity classifier. Position
-    and transcript spelling are not typography. Source events and compiler
-    geometry remain untouched; only the F09 profile assignment is refined.
+    Use a dominant direction with enough long edges; diagonal glyphs and
+    whole-word rotation with a tilted baseline remain ambiguous.
     """
-    height = float(source.get("video_info", {}).get("height") or 0)
-    width = int(source.get("video_info", {}).get("width") or 0)
-    if height <= 0 or width <= 0:
-        raise ValueError("missing_source_dimensions_for_style_grouping")
+    bounds = mask_bbox(mask)
+    if bounds is None:
+        return None
+    x1,y1,x2,y2 = bounds
+    crop = mask[y1:y2,x1:x2]
+    h,w = crop.shape
+    if h < 15 or w/h > 20:
+        return None
+    normalized = cv2.resize(crop, (max(1, round(w*80/h)), 80), interpolation=cv2.INTER_NEAREST)
+    # Pad the actual glyph edges; don't let the OCR crop truncate straight stems.
+    normalized = cv2.copyMakeBorder(normalized, 2, 2, 2, 2, cv2.BORDER_CONSTANT, value=0)
+    lines = cv2.HoughLinesP(cv2.Canny(normalized, 50, 150), 1, np.pi/180,
+                           threshold=15, minLineLength=25, maxLineGap=3)
+    if lines is None:
+        return None
+    stems, baselines = [], []
+    for x,y,xx,yy in lines[:,0]:
+        dx,dy = (int(xx-x),int(yy-y)) if yy > y else (int(x-xx),int(y-yy))
+        length = math.hypot(dx,dy)
+        angle = math.degrees(math.atan2(-dx,dy))
+        if abs(angle) <= 27:
+            stems.append((angle,length))
+        elif abs(angle) >= 70:
+            baselines.append((90-abs(angle),length))
+    total = sum(v for _,v in stems)
+    if total < 100:
+        return None
+    for label, lo, hi in (("upright", -3, 3), ("italic", 6, 21)):
+        chosen = [(a,v) for a,v in stems if lo <= a <= hi]
+        if len(chosen) < 3 or sum(v for _,v in chosen) < .72*total:
+            continue
+        if label == "italic":
+            # A slanted baseline is evidence for rotation rather than font slant.
+            if sum(v for a,v in baselines if a > 5) > .4*sum(v for _,v in baselines):
+                continue
+            if max(a for a,_ in chosen)-min(a for a,_ in chosen) > 8:
+                continue
+        return label
+    return None
 
-    def features(event, min_chars=3):
-        direct = [o for o in event.get("observations") or []
-                  if o.get("observation_provenance") == "accepted_direct"
-                  and valid_bbox(o.get("bbox"), width, int(height))
-                  and len(normalized_token(o.get("text"))) >= min_chars]
-        if not direct:
-            return None
-        # Repeated identical reads, not a changing mixture of partial letters.
+
+def measure_group_glyph_thickness(eligible: Dict[str, Any], video_path: Path,
+                                 slant_out=None) -> Dict[str, float]:
+    """Repeated direct glyph masks only: a grouping feature, not a font-weight label."""
+    root = Path(__file__).resolve().parents[2]
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from scripts.standalone.video_cloner_thickness_stroke import measure_glyph_thickness
+    info = eligible.get("video_info") or {}
+    fps = float(info.get("fps") or 0)
+    width, height = int(info.get("width") or 0), int(info.get("height") or 0)
+    if fps <= 0 or min(width, height) <= 0:
+        return {}
+    requests = defaultdict(list)
+    for event in eligible.get("caption_style_events") or []:
+        color = parse_hex_color((event.get("colors") or {}).get("fill"))
+        if color is None or not event.get("event_id"):
+            continue
         reads = defaultdict(list)
-        for o in direct:
-            reads[normalize_text(o.get("text"))].append(o)
-        text, observations = min(reads.items(), key=lambda pair: (-len(pair[1]), -len(normalized_token(pair[0])), pair[0]))
-        chars = sum(c.isalnum() for c in text)
-        if chars < min_chars:
-            return None
-        ratios, sizes = [], []
-        for o in observations:
-            x1, y1, x2, y2 = o["bbox"]
-            ratios.append((x2-x1)/max(1, y2-y1)/chars)
-            sizes.append((y2-y1)/height)
-        aspect = float(np.median(ratios))
-        size = float(np.median(sizes))
-        rgb = parse_hex_color((event.get("colors") or {}).get("fill"))
-        accent = (max(rgb)-min(rgb))/max(1, max(rgb)) >= .25 if rgb else None
-        return aspect, size, accent
+        for obs in event.get("observations") or []:
+            if (obs.get("observation_provenance") == "accepted_direct"
+                    and obs.get("timestamp") is not None
+                    and valid_bbox(obs.get("bbox"), width, height)
+                    and len(normalized_token(obs.get("text"))) >= 3):
+                reads[normalize_text(obs["text"])].append(obs)
+        if not reads:
+            continue
+        _, observations = min(reads.items(), key=lambda row: (-len(row[1]), row[0]))
+        ordered = sorted(observations, key=lambda obs: float(obs["timestamp"]))
+        # Same repeated string, up to three distinct real frames.
+        selected = {round(float(o["timestamp"])*fps): o for o in (
+            ordered[0], ordered[-1], max(ordered, key=lambda o: float(o.get("caption_score") or 0)))}
+        if len(selected) < 2:
+            continue
+        for index, obs in selected.items():
+            if index >= 0:
+                requests[index].append((event["event_id"], valid_bbox(obs["bbox"], width, height), color))
+    values = defaultdict(list)
+    slant_votes = defaultdict(list)
+    cap = cv2.VideoCapture(str(video_path))
+    try:
+        if not cap.isOpened() or (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))) != (width, height):
+            return {}
+        # Decode once in order, as in the existing F09 source-fill pass.
+        for index in range(max(requests, default=-1)+1):
+            if not cap.grab():
+                break
+            if index not in requests:
+                continue
+            ok, frame = cap.retrieve()
+            if not ok or frame is None:
+                continue
+            for eid, bbox, color in requests[index]:
+                x1, y1, x2, y2 = bbox
+                crop = frame[y1:y2, x1:x2]
+                h, w = crop.shape[:2]
+                if min(h, w) < 15:
+                    continue
+                # The same narrow color tolerance as the existing F09 fill pass;
+                # no edge-only fallback for thickness (edges are not filled glyphs).
+                mask = largest_reasonable_components(color_distance_mask(crop, [color], 38))
+                if not source_mask_usable(mask, (0, 0, w, h)):
+                    continue
+                bounds = mask_bbox(mask)
+                if (np.count_nonzero(mask)/mask.size > .55
+                        or bounds[2]-bounds[0] < .75*w or bounds[3]-bounds[1] < .65*h):
+                    continue
+                result = measure_glyph_thickness(mask)
+                if result and .035 <= result["normalized_to_glyph_height"] <= .35:
+                    values[eid].append(result["normalized_to_glyph_height"])
+                if slant_out is not None:
+                    vote = _glyph_stem_slant(mask)
+                    if vote is not None:
+                        slant_votes[eid].append(vote)
+    finally:
+        cap.release()
+    if slant_out is not None:
+        slant_out.update({eid: rows[0] for eid, rows in slant_votes.items()
+                          if len(rows) >= 2 and len(set(rows)) == 1})
+    return {eid: round(float(np.median(rows)), 6) for eid, rows in values.items()
+            if len(rows) >= 2 and max(rows)-min(rows) <= .35*float(np.median(rows))}
 
-    def bucket(f):
-        aspect, size, accent = f
-        return ("unknown" if accent is None else "accent" if accent else "neutral",
-                "display" if size >= .055 else "body",
-                "narrow" if aspect < .55 else "wide" if aspect >= .8 else "regular")
+
+def refine_compiled_style_groups(source: Dict[str, Any], eligible: Dict[str, Any],
+                                 glyph_thickness: Optional[Dict[str, float]] = None,
+                                 glyph_slant: Optional[Dict[str, str]] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Group compatible glyph evidence, not size, fill, or composition.
+
+    Complete-link compatibility prevents a chain of intermediate proportions
+    from merging materially different extremes. Unknown weight/slant are not
+    observations of regular/upright. Singletons remain optional evidence.
+    """
+    height = int(source.get("video_info", {}).get("height") or 0)
+    width = int(source.get("video_info", {}).get("width") or 0)
+    if min(height, width) <= 0:
+        raise ValueError("missing_source_dimensions_for_style_grouping")
+    thickness, slant = glyph_thickness or {}, glyph_slant or {}
+    evidence = {}
+    events = eligible.get("caption_style_events") or []
+    for event in events:
+        eid = event.get("event_id")
+        reads = defaultdict(list)
+        for o in event.get("observations") or []:
+            if ((o.get("observation_provenance") == "accepted_direct" or o.get("f09_repeated_refined_evidence"))
+                    and valid_bbox(o.get("bbox"), width, height)
+                    and normalized_token(o.get("text"))):
+                reads[normalize_text(o["text"])].append(o)
+        if not eid or not reads:
+            continue
+        text, observations = min(reads.items(), key=lambda p: (-len(p[1]), -len(normalized_token(p[0])), p[0]))
+        chars = sum(c.isalnum() for c in text)
+        if not chars:
+            continue
+        ratios = [(o["bbox"][2]-o["bbox"][0])/max(1,o["bbox"][3]-o["bbox"][1])/chars for o in observations]
+        # Short strings have little proportion evidence (I vs W). They may
+        # supply repeated measured ink/slant but must not seed aspect groups.
+        aspect = float(np.median(ratios)) if chars >= 3 else None
+        evidence[eid] = (aspect, thickness.get(eid), slant.get(eid), len(observations), chars)
+
+    def compatible(a, b):
+        return ((a[0] is None or b[0] is None or abs(math.log(a[0]/b[0])) <= math.log(1.50))
+                and (a[1] is None or b[1] is None or abs(math.log(a[1]/b[1])) <= math.log(1.40))
+                and (a[2] is None or b[2] is None or a[2] == b[2]))
 
     def distance(a, b):
-        # Glyph-box width per observed character is a rough proportion proxy,
-        # not actual font identification. Scale and fill only guide grouping.
-        return (abs(math.log(max(.05,a[0])/max(.05,b[0])))
-                + .35*abs(math.log(max(.005,a[1])/max(.005,b[1])))
-                + (.45 if a[2] is not None and b[2] is not None and a[2] != b[2] else 0.))
+        return sum(abs(math.log(a[i]/b[i])) for i in (0,1) if a[i] is not None and b[i] is not None)
 
-    evidence = {}
-    buckets = defaultdict(list)
-    for event in eligible.get("caption_style_events") or []:
-        f = features(event)
-        if f is not None:
-            eid = event["event_id"]
-            evidence[eid] = f
-            buckets[bucket(f)].append(f)
-    # Use the established profile budget, rather than exploding the number of
-    # editor choices. Count identities, not the number of frames they persist.
-    budget = max(1, len(source.get("caption_style_profiles") or source.get("style_profiles") or []))
-    seeds = sorted(buckets, key=lambda k: (-len(buckets[k]), k))[:budget]
-    if not seeds:
+    # Stronger repeated measurements establish prototypes first. A weak
+    # observation may join a compatible group, but may not move its prototype.
+    ordered = sorted(evidence, key=lambda eid: (evidence[eid][0] is None,
+                     evidence[eid][1] is None, evidence[eid][2] is None,
+                     -evidence[eid][3], -evidence[eid][4], eid))
+    clusters = []
+    for eid in ordered:
+        f = evidence[eid]
+        candidates = [c for c in clusters if all(compatible(f, evidence[m]) for m in c["anchors"])]
+        if candidates:
+            group = min(candidates, key=lambda c: (np.mean([distance(f,evidence[m]) for m in c["anchors"]]), -len(c["members"])))
+        else:
+            group = {"anchors": [], "members": []}
+            clusters.append(group)
+        group["members"].append(eid)
+        if not group["anchors"] or (f[0] is not None and f[3] >= 2):
+            group["anchors"].append(eid)
+    if not clusters:
         return eligible, {}
-    prototypes = []
-    profiles = []
-    for i, key in enumerate(seeds, 1):
+    assignments, profiles = {}, []
+    uncertain = []
+    clusters.sort(key=lambda c: (-len(c["members"]), min(c["members"])))
+    for i, cluster in enumerate(clusters, 1):
         gid = f"f09_style_{i:02d}"
-        members = buckets[key]
-        center = (float(np.median([f[0] for f in members])), float(np.median([f[1] for f in members])), members[0][2])
-        prototypes.append((gid, key, center))
-        profiles.append({"style_id": gid, "role": "visual_caption_review", "bucket_key": "|".join(key),
-                         "seed_identity_count": len(members), "sample_count": 0})
-    assignments = {}
-    for event in source.get("caption_style_events") or source.get("style_events") or []:
-        eid = event.get("event_id")
-        f = evidence.get(eid) or features(event, min_chars=1)
-        if not eid or f is None:
-            continue
-        gid, _, _ = min(prototypes, key=lambda p: (bucket(f) != p[1], distance(f,p[2]), p[0]))
-        assignments[eid] = gid
-    events = [{**e, "style_profile_id": assignments[e["event_id"]]} for e in eligible.get("caption_style_events") or [] if e.get("event_id") in assignments]
-    for p in profiles:
-        p["sample_count"] = sum(e["style_profile_id"] == p["style_id"] for e in events)
-    primary = max(profiles, key=lambda p: (p["sample_count"], p["seed_identity_count"]))["style_id"]
-    return {**eligible, "caption_style_events": events, "style_events": events,
+        members = cluster["members"]
+        values = [evidence[eid] for eid in cluster["anchors"]]
+        inks = [f[1] for f in values if f[1] is not None]
+        aspects = [f[0] for f in values if f[0] is not None]
+        orientations = {f[2] for f in values if f[2] is not None}
+        policy = ("observed_italic" if orientations == {"italic"} else
+                  "observed_upright" if orientations == {"upright"} else None)
+        profiles.append({"style_id": gid, "role": "visual_caption_review", "sample_count": len(members),
+                         "seed_identity_count": len(cluster["anchors"]),
+                         "glyph_thickness_ratio": float(np.median(inks)) if inks else None,
+                         "glyph_aspect_ratio": float(np.median(aspects)) if aspects else None,
+                         "slant_policy": policy,
+                         "optional_uncertain": len(cluster["anchors"]) < 2})
+        for eid in members:
+            assignments[eid] = gid
+            f = evidence[eid]
+            if f[3] < 2 or (f[0] is None and f[1] is None):
+                uncertain.append(eid)
+    grouped = [{**e, "style_profile_id": assignments[e["event_id"]],
+                "f09_group_glyph_thickness_ratio": thickness.get(e["event_id"]),
+                "f09_group_glyph_slant": slant.get(e["event_id"])}
+               for e in events if e.get("event_id") in assignments]
+    return {**eligible, "caption_style_events": grouped, "style_events": grouped,
             "caption_style_profiles": profiles, "style_profiles": profiles,
-            "caption_style_resolved": {**(eligible.get("caption_style_resolved") or {}), "primary_style_id": primary}}, {
-                "basis": "compiled_visual_identity_direct_ocr_proportions_fill_size",
+            "caption_style_resolved": {**(eligible.get("caption_style_resolved") or {}), "primary_style_id": profiles[0]["style_id"]}}, {
+                "basis": "compiled_visual_identity_adaptive_glyph_proportions_thickness_slant",
+                "glyph_thickness_identity_count": len(thickness), "glyph_slant_evidence": dict(slant),
                 "profiles": profiles, "event_to_group": assignments,
-                "eligible_identity_count": len(evidence),
+                "uncertain_event_ids": uncertain, "eligible_identity_count": len(evidence),
                 "source_font_identity_verified": False,
             }
 
@@ -418,7 +587,7 @@ def select_samples(
             continue
         label = normalize_text(event.get("observed_text"))
         direct = [o for o in event.get("observations") or []
-                  if o.get("observation_provenance") == "accepted_direct"
+                  if (o.get("observation_provenance") == "accepted_direct" or o.get("f09_repeated_refined_evidence"))
                   and o.get("timestamp") is not None
                   and valid_bbox(o.get("bbox"), width, height)
                   and min_chars <= len(normalized_token(o.get("text"))) <= max_chars]
@@ -449,10 +618,12 @@ def select_samples(
             "timestamp": timestamp,
             "bbox": bbox,
             "direct_read_count": reads[text],
-            "observation_provenance": "accepted_direct",
+            "observation_provenance": observation.get("observation_provenance"),
+            "raw_ocr_text": observation.get("raw_ocr_text", text),
             "font_height_px": int(typography.get("font_height_px") or max(10, bbox[3] - bbox[1])),
             "font_weight_hint": str(typography.get("font_weight") or "unknown"),
-            "font_style_hint": str(typography.get("font_style") or "normal_or_unknown"),
+            "font_style_hint": str(typography.get("font_style") or "unknown"),
+            "f09_group_glyph_thickness_ratio": event.get("f09_group_glyph_thickness_ratio"),
             "fill_rgb": parse_hex_color((event.get("colors") or {}).get("fill")),
             "stroke_rgb": parse_hex_color((event.get("colors") or {}).get("stroke")),
             "shadow_rgb": parse_hex_color((event.get("colors") or {}).get("shadow")),
@@ -466,6 +637,7 @@ def select_samples(
     for profile, rows in grouped.items():
         rows.sort(
             key=lambda row: (
+                row.get("f09_group_glyph_thickness_ratio") is None,
                 -float(row["confidence"]),
                 -float(row["text_similarity"]),
                 -min(3, int(row["direct_read_count"])),
@@ -573,23 +745,6 @@ def mask_bbox(mask: np.ndarray) -> Optional[Tuple[int, int, int, int]]:
     if len(xs) == 0:
         return None
     return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
-
-
-def target_weight(sample: Dict[str, Any]) -> int:
-    hint = str(sample.get("font_weight_hint") or "").lower()
-    if "black" in hint or "heavy" in hint:
-        return 900
-    if "extra" in hint and "bold" in hint:
-        return 800
-    if "bold" in hint:
-        return 700
-    if "semi" in hint or "demi" in hint:
-        return 600
-    if "medium" in hint:
-        return 500
-    if "light" in hint:
-        return 300
-    return 400
 
 
 def _safe_font_bbox(
@@ -852,16 +1007,12 @@ def mask_score(observed: np.ndarray, rendered: np.ndarray) -> Dict[str, float]:
 
 
 def face_hint_penalty(face: Dict[str, Any], samples: Sequence[Dict[str, Any]]) -> float:
-    if not samples:
-        return 0.0
-    target = int(round(sum(target_weight(s) for s in samples) / len(samples)))
-    weight = int(face.get("weight_class") or 400)
-    penalty = min(0.18, abs(weight - target) / 3000.0)
-    style_hint = " ".join(str(s.get("font_style_hint") or "") for s in samples).lower()
-    wants_italic = "italic" in style_hint or "oblique" in style_hint
-    if bool(face.get("italic")) != wants_italic:
-        penalty += 0.06
-    return penalty
+    # The upstream detector does not establish a font face or intrinsic weight.
+    # Historical caches may contain Bold from box height/outline and
+    # normal_or_unknown from a missing slant classifier. Neither is glyph
+    # evidence. Rank real rendered faces on pixels; retain the score field
+    # for the existing report contract, not as a fabricated typographic prior.
+    return 0.0
 
 
 def _comparison_padding(mask: np.ndarray) -> Tuple[int, int]:
@@ -1943,6 +2094,9 @@ def write_one_frame_visual_proof(
     proof_dir: Path,
     options: Dict[str, int],
     generic_candidates: Sequence[Dict[str, Any]] = (),
+    slant_policy: Optional[str] = None,
+    dominant_families: Sequence[str] = (),
+    optional_uncertain: bool = False,
 ) -> Dict[str, Any]:
     """Compare independent source properties; visualize mixed font + fill candidates."""
     if profile_id not in prepared_by_profile:
@@ -2021,6 +2175,11 @@ def write_one_frame_visual_proof(
         layer = next((row for row in layers if row.get("textplus_node") == layer_name), None)
         if not font_file or layer is None or not Path(font_file).is_file():
             continue
+        if slant_policy:
+            # Preset fonts must respect the same review group policy as local
+            # candidates; their colors remain independent evidence.
+            if bool(re.search(r"italic|oblique|slanted", str(layer.get("face") or ""), re.I)) != (slant_policy == "observed_italic"):
+                continue
         rendered = render_mask(
             {"path": font_file, "index": int(shape.get("font_index") or 0),
              "reference_variable_weight": shape.get("reference_variable_weight"),
@@ -2215,8 +2374,27 @@ def write_one_frame_visual_proof(
         combinations.append(combo)
         fill_name = combo["fill_source"].get("preset") or "source RGB"
     effects_proof = _fit_one_frame_effects(source_bgr, observed, sample, combinations, proof_dir, max_successful=3)
-    # Only candidates that produced a usable recipe can consume a Top 3 slot.
-    combinations = [c for c in combinations if (c.get("effects_proof") or {}).get("render_recipe_px")]
+    primary = [c for c in combinations if (c.get("effects_proof") or {}).get("render_recipe_px")]
+    for c in primary:
+        c["candidate_role"] = "visual_top3"
+    extras = []
+    if len(primary) == 3 and (dominant_families or optional_uncertain) and (optional_uncertain or primary[0]["measured"]["group_visual_score"] - primary[-1]["measured"]["group_visual_score"] <= .06):
+        floor = primary[-1]["measured"]["group_visual_score"] - .08
+        remaining = [c for c in combinations if c not in primary and c["measured"]["group_visual_score"] >= floor]
+        family = lambda c: normalized_token(c["font_source"]["family"])
+        primary_families = {family(c) for c in primary}
+        dominant = next((c for name in dominant_families for c in remaining if family(c) == name and name not in primary_families), None)
+        diverse = next((c for c in remaining if family(c) not in primary_families and (dominant is None or family(c) != family(dominant))), None)
+        for c in (dominant, diverse):
+            if c is None:
+                continue
+            extra_dir = proof_dir / ("context_" + str(len(extras)+1))
+            extra_dir.mkdir(exist_ok=True)
+            _fit_one_frame_effects(source_bgr, observed, sample, [c], extra_dir, max_successful=1)
+            if (c.get("effects_proof") or {}).get("render_recipe_px"):
+                c["candidate_role"] = "contextual_alternative"
+                extras.append(c)
+    combinations = primary + extras
     for i, combo in enumerate(combinations, 1):
         preview = next(p for _, c, p in scored if c is combo)
         panels.append((f"COMBO #{i}: {combo['font_source']['family']} / {combo['font_source']['face']}", preview))
@@ -2290,6 +2468,7 @@ def write_one_frame_visual_proof(
             "animation": None,
         }
         combined_panels.append((f"COMBINED: {font['family']} / {selected['font_size_pillow_px']}px", preview))
+    combinations = [c for c in combinations if c.get("integrated_status") == "rendered_provisional_complete_candidate"]
     if len(combined_panels) > 1:
         rendered_panels = []
         for caption, picture in combined_panels:
@@ -2462,10 +2641,15 @@ def main() -> int:
         original_style = style_report
         style_report, ownership_evidence = restrict_to_compiled_caption_evidence(
             style_report, style_path, args.compiler_report, args.review_fcpxml)
-        style_report, grouping = refine_compiled_style_groups(original_style, style_report)
+    if args.compiler_report:
+        slant = {}
+        thickness = measure_group_glyph_thickness(style_report, video_path, slant)
+        style_report, grouping = refine_compiled_style_groups(original_style, style_report, thickness, slant)
         if grouping:
             grouping["caption_style_sha256"] = hashlib.sha256(style_path.read_bytes()).hexdigest()
             grouping["fcpxml_sha256"] = ownership_evidence["fcpxml_sha256"]
+            grouping["title_evidence"] = ownership_evidence.pop("title_evidence")
+
     video_info = style_report.get("video_info") or {}
     fps = float(video_info.get("fps") or 0.0)
     width = int(video_info.get("width") or 0)
@@ -2503,11 +2687,10 @@ def main() -> int:
         warnings.append(f"duplicate_font_files_skipped:{duplicate_font_files}")
     if not faces:
         raise RuntimeError("No readable TTF/OTF/TTC font faces were found")
-
     samples_by_profile = select_samples(
         style_report,
         min_confidence=args.min_event_confidence,
-        min_chars=max(1, args.min_text_chars),
+        min_chars=1 if args.compiler_report else max(1, args.min_text_chars),
         max_chars=max(args.min_text_chars, args.max_text_chars),
     )
     if not samples_by_profile:
@@ -2584,10 +2767,15 @@ def main() -> int:
         "max_glyph_side_px": args.max_glyph_side_px,
         "max_glyph_pixels": args.max_glyph_pixels,
     }
-    tasks = [
-        (profile, prepared, faces, options)
-        for profile, prepared in prepared_by_profile.items()
-    ]
+    slant_policies = {row["style_id"]: row.get("slant_policy") for row in grouping.get("profiles", [])}
+    tasks = []
+    for profile, prepared in prepared_by_profile.items():
+        policy = slant_policies.get(profile)
+        pool = ([face for face in faces if bool(face["italic"]) == (policy == "observed_italic")]
+                if policy else faces)
+        if not pool:
+            slant_policies[profile] = None
+        tasks.append((profile, prepared, pool or faces, options))
     with ProcessPoolExecutor(max_workers=min(5, len(tasks))) as executor:
         profile_results = list(executor.map(score_profile, tasks))
 
@@ -2722,10 +2910,16 @@ def main() -> int:
                 args.visual_proof_profile, proof_dir, options,
                 generic_candidates=next((row["candidates"] for row in profile_results
                                          if row["style_profile_id"] == args.visual_proof_profile), []),
+                slant_policy=slant_policies.get(args.visual_proof_profile),
             )
         if args.visual_proof_all:
             proof_root = args.visual_proof_dir or output_path.parent / "f09_visual_proofs"
             by_profile = {}
+            family_votes = defaultdict(int)
+            for result in profile_results:
+                if result["candidates"]:
+                    family_votes[normalized_token(result["candidates"][0]["family"])] += int(profiles_lookup.get(result["style_profile_id"], {}).get("sample_count") or 1)
+            dominant_families = sorted(family_votes, key=lambda f: (-family_votes[f], f))
             for profile_id in sorted(set(profiles_lookup) | set(prepared_by_profile)):
                 if profile_id not in prepared_by_profile:
                     by_profile[profile_id] = {
@@ -2739,9 +2933,12 @@ def main() -> int:
                         profile_id, proof_root / profile_id, options,
                         generic_candidates=next((row["candidates"] for row in profile_results
                                                  if row["style_profile_id"] == profile_id), []),
+                        slant_policy=slant_policies.get(profile_id),
+                        dominant_families=dominant_families,
+                        optional_uncertain=bool(profiles_lookup.get(profile_id, {}).get("optional_uncertain")),
                     )
                     by_profile[profile_id] = {
-                        "status": "generated" if proof.get("combined_candidate_count") == 3 else "incomplete",
+                        "status": "generated" if proof.get("combined_candidate_count", 0) > 0 else "unavailable",
                         "source_event_id": proof.get("source_event_id"),
                         "source_frame": proof.get("source_frame"),
                         "source_text": proof.get("source_text"),

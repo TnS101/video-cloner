@@ -231,6 +231,13 @@ def plan_titles(root: Path, selections: dict, fcpxml: Path, approvals: dict | No
     width, height = int(format_rows[0].get("width") or 0), int(format_rows[0].get("height") or 0)
     if width <= 0 or height <= 0:
         raise ValueError("bad_frame_size")
+    grouping = (static_doc or {}).get('f09_style_grouping') or {}
+    exact_titles = grouping.get('title_evidence')
+    review_by_title = None
+    if exact_titles is not None:
+        review_by_title = {(r['start_frame'], r['end_frame'], r['lane'], r['text']): r for r in exact_titles}
+        if len(review_by_title) != len(exact_titles) or len(exact_titles) != len(titles):
+            raise ValueError('F09 compiler title identity mismatch')
     rows, reason = [], Counter()
     for ordinal, node in enumerate(titles, 1):
         text = next((v.text or "" for v in node.iter("text-style")), "")
@@ -265,11 +272,27 @@ def plan_titles(root: Path, selections: dict, fcpxml: Path, approvals: dict | No
         matches.sort()
         status = "matched"
         selected = None
-        if not matches:
+        if review_by_title is not None:
+            evidence = review_by_title.get((frame_start, frame_start+frame_duration, lane, text))
+            if evidence is None:
+                raise ValueError(f'F09 compiler title identity mismatch:{ordinal}')
+            mapped = {grouping['event_to_group'][eid] for eid in evidence['event_ids']
+                      if eid in grouping['event_to_group']}
+            available = mapped & selections['groups'].keys()
+            if len(mapped) == 1 and len(available) == 1:
+                selected = next(iter(available))
+                # Preserve uncertainty as metadata even when an approved group
+                # is inherited without another manual choice.
+            elif len(mapped) > 1:
+                status = 'ambiguous_style'
+            elif evidence['visual_event_identity']:
+                status = 'no_usable_visual_group'
+            else:
+                status = 'no_source_event'
+        elif not matches:
             status = "no_source_event"
         else:
             best = matches[0]
-            # A different style with almost identical timing is not an exact assignment.
             conflicting = any(m[3] != best[3] and m[0] - best[0] < 0.04 and m[1] - best[1] < 0.10 for m in matches[1:])
             if conflicting:
                 status = "ambiguous_style"
@@ -283,6 +306,7 @@ def plan_titles(root: Path, selections: dict, fcpxml: Path, approvals: dict | No
         reason[status] += 1
         rows.append({"ordinal": ordinal, "text": text, "start_frame": frame_start, "duration": frame_duration, "lane": lane,
                      "center": center, "style_id": selected, "status": status,
+                     "font_evidence_uncertain": bool(review_by_title is not None and (status != "matched" or any(eid in grouping.get("uncertain_event_ids", []) for eid in evidence["event_ids"]))),
                      "native_style": _oss002_native_style(node, width, center, ordinal),
                      "frame_width": width,
                      "source_fcp_font_size": float(node.find("./text-style-def/text-style").get("fontSize")),
@@ -291,8 +315,21 @@ def plan_titles(root: Path, selections: dict, fcpxml: Path, approvals: dict | No
     for row in rows:
         if row['style_id'] or row['status'] == 'editor_skip_or_none':
             continue
-        proposal = _suggest_style(row, events, matched, selections['groups'], frame_rate)
+        # Unknown source slant is not proof of italic. Suggest upright
+        # fallback for unassigned titles; the editor retains the final choice.
+        slant_policies = {p['style_id']: p.get('slant_policy') for p in
+                          ((static_doc or {}).get('f09_style_grouping') or {}).get('profiles', [])}
+        allowed = {gid: value for gid, value in selections['groups'].items()
+                   if slant_policies.get(gid) != 'observed_italic'}
+        if allowed:
+            pool = [m for m in matched if m['style_id'] in allowed]
+            proposal = _suggest_style(row, events, pool, allowed, frame_rate)
+            if proposal == 'unresolved':
+                proposal = _suggest_style(row, events, matched, selections['groups'], frame_rate)
+        else:
+            proposal = _suggest_style(row, events, matched, selections['groups'], frame_rate)
         row['proposed_style_id'] = proposal
+        row['fallback_source_status'] = row['status']
         confirmed = (approvals or {}).get(proposal)
         if confirmed is not None:
             if confirmed not in selections['groups'] or selections['groups'][confirmed]['static']['decision'] != 'candidate':
@@ -300,6 +337,11 @@ def plan_titles(root: Path, selections: dict, fcpxml: Path, approvals: dict | No
             row['style_id'] = confirmed
             row['status'] = 'owner_confirmed_fallback'
     for row in rows:
+        pair = selections['groups'].get(row.get('style_id'), {}).get('static') or {}
+        selected_from = pair.get('selected_from_style_id', row.get('style_id'))
+        if selected_from != row.get('style_id'):
+            row['font_evidence_uncertain'] = True
+            row['editor_group_fallback'] = selected_from
         # No legacy FCPXML stroke or guessed style assignment authorizes an outline.
         start = row['start_frame'] / frame_rate
         end = (row['start_frame'] + row['duration']) / frame_rate
@@ -681,6 +723,307 @@ def _attach_coupled_layout_targets(rows: list[dict], authority: dict, events: li
             if not any(m['id'] == member['id'] for m in decision['members']):
                 decision['members'].append({'ordinal': row['ordinal'], 'id': member['id'], 'text': row['text'],
                                            'mode': 'preserve_existing_geometry', 'window': member['window']})
+    # A rejected OCR spelling is not necessarily a rejected spatial region.
+    # Use only a repeated near-read of the exact final owner in an already
+    # supported composition. It supplies a provisional center, not glyph size.
+    decisions = {d['pattern_id']: d for d in result['states']}
+    for group in sorted(layouts, key=rank):
+        decision = decisions[group['pattern_id']]
+        if decision['status'] not in {'selected_static_pose', 'selected_compatible_persistent_state',
+                                     'alternate_state_no_new_complete_member'}:
+            continue
+        members = group['members']
+        anchors = []
+        for m in members:
+            row = by_id.get(m['id']) or {}
+            prior = row.get('source_position_target') or {}
+            if (m['geometry_status'] != 'whole_text_bbox_proxy'
+                    or not prior.get('composition_pattern_id')):
+                continue
+            a,b,c,d = prior['bbox_xyxy_px']
+            x,y,z,w = [v*scale for v,scale in zip(m['bbox_source_px'], (sx,sy,sx,sy))]
+            extent = min(d-b,w-y)
+            dx,dy = (a+c-x-z)/2, (b+d-y-w)/2
+            if prior.get('position_anchor_mode') == 'center_x_visible_bottom_y':
+                dy = d-w
+            if (extent <= 0 or hypot(dx,dy) > .5*extent
+                    or abs(log((c-a)/(z-x))) > .15 or abs(log((d-b)/(w-y))) > .15):
+                anchors = []
+                break
+            anchors.append((m['id'],dx,dy,extent))
+        if len(anchors) < 2:
+            continue
+        dx,dy = median(a[1] for a in anchors), median(a[2] for a in anchors)
+        if any(hypot(a-dx,b-dy) > .15*h for _,a,b,h in anchors):
+            continue
+        anchor_ids = {a[0] for a in anchors}
+        support = set(group['source_frame_support'])
+        for m in members:
+            row = by_id.get(m['id']) or {}
+            if (not row or row.get('source_position_target') or row.get('composition_partial_anchor')
+                    or row.get('composition_region_anchor') or m['geometry_status'] == 'whole_text_bbox_proxy'):
+                continue
+            event = event_by_id.get(m['event_id']) or {}
+            if (event.get('visual_event_identity') != m.get('visual_event_identity')
+                    or not m.get('visual_event_identity') or _norm(event.get('text') or '') != _norm(row['text'])
+                    or len(event.get('tracklet_ids') or []) != 1):
+                continue
+            full = _norm(row['text'])
+            def near_read(value):
+                read = _norm(value or '')
+                return (len(full) >= 5 and len(read) == len(full)
+                        and sum(a != b for a,b in zip(read,full)) <= 1)
+            if not near_read(m['observed_text']):
+                continue
+            frames = {round(float(o['timestamp'])*group['source_fps']) for o in event.get('observations', [])
+                      if o.get('observation_provenance') == 'accepted_direct' and near_read(o.get('text'))} & support
+            if len(frames) < 2:
+                continue
+            # Require stable spatial relationships, not just temporal overlap.
+            peers = {next(iter({rel['source_identity'],rel['target_identity']}-{m['id']}))
+                     for rel in group['spatial_relationships']
+                     if rel['relationship_type'] in {'ABOVE','BELOW','SAME_BASELINE'}
+                     and rel['consistency'] == 'STATIC_RELATIONSHIP' and rel['supporting_frame_count'] >= 2
+                     and m['id'] in (rel['source_identity'],rel['target_identity'])
+                     and rel['source_identity'] != rel['target_identity']}
+            if not peers & anchor_ids:
+                continue
+            if any(other is not row and
+                   (other.get('source_position_target') or other.get('composition_region_anchor') or {}).get('source_event_id') == m['event_id']
+                   and row['start_frame'] < other['start_frame']+other['duration']
+                   and other['start_frame'] < row['start_frame']+row['duration'] for other in rows):
+                continue
+            x,y,z,w = map(float,m['bbox_source_px'])
+            bbox = [x*sx+dx,y*sy+dy,z*sx+dx,w*sy+dy]
+            if not (0 <= bbox[0] < bbox[2] <= sw*sx and 0 <= bbox[1] < bbox[3] <= sh*sy):
+                continue
+            target = {'bbox_xyxy_px': bbox, 'source_bbox_xyxy_px': [x,y,z,w],
+                      'source_event_id': m['event_id'], 'timestamp': group['snapshot_seconds'],
+                      'coordinate_space': 'timeline_pixels_top_left',
+                      'composition_pattern_id': group['pattern_id'], 'composition_member_id': m['id'],
+                      'basis': 'repeated_near_read_composition_region_center_proxy',
+                      'geometry_confidence': 'provisional_position_only',
+                      'support_frames': sorted(frames), 'persistent_anchor_offset_px': [dx,dy],
+                      'anchor_member_ids': sorted(anchor_ids)}
+            row['composition_region_anchor'] = target
+            decision['members'] = [v for v in decision['members'] if v['id'] != m['id']]
+            decision['members'].append({'ordinal': row['ordinal'], 'id': m['id'], 'text': row['text'],
+                                        'mode': 'provisional_region_center', 'window': m['window'], 'target': target})
+            if decision['status'] == 'alternate_state_no_new_complete_member':
+                decision['status'] = 'selected_provisional_persistent_region'
+                for peer in members:
+                    if peer['id'] != m['id']:
+                        decision['members'].append({'ordinal': by_id[peer['id']]['ordinal'],
+                            'id': peer['id'], 'text': peer['text'], 'window': peer['window'],
+                            'mode': 'preserve_existing_geometry'})
+
+    # A final word can own a region whose repeated OCR reads include an
+    # adjacent word. The suffix's right/bottom edges are useful; its center
+    # and width are not. Tie those edges to an existing co-visible full anchor.
+    # Never borrow a compound region for a transcript-only (ownerless) title.
+    owners = Counter(c.get('visual_event_identity') for c in authority.get('execution') or [])
+    owner_events = {}
+    for event in events:
+        owner_events.setdefault(event.get('visual_event_identity'), []).append(event)
+    for cue in authority.get('execution') or []:
+        row = by_id.get(cue['id']) or {}
+        identity = cue.get('visual_event_identity')
+        if (not row or not row.get('style_id') or not identity or owners[identity] != 1
+                or row.get('source_position_target') or row.get('composition_partial_anchor')
+                or row.get('composition_region_anchor')):
+            continue
+        matches = owner_events.get(identity, [])
+        if len(matches) != 1:
+            continue
+        event = matches[0]
+        if (event.get('role') != 'spoken_caption' or len(event.get('tracklet_ids') or []) != 1
+                or _norm(event.get('text') or '') != _norm(row['text']) or len(row['text'].split()) != 1):
+            continue
+        full = _norm(row['text'])
+        if len(full) < 3:
+            continue
+        def in_window(o):
+            t = float(o['timestamp']) * fps
+            return cue['start_frame'] <= t < cue['end_frame']
+        obs = [o for o in event.get('observations', []) if in_window(o)
+               and o.get('observation_provenance') in {'accepted_direct','accepted_refined'}
+               and o.get('bbox') and len(o['bbox']) == 4]
+        # One direct read must actually delimit the suffix; compact repeated
+        # reads may corroborate that same phrase, not guess a new split.
+        phrases = {_norm(o['text']) for o in obs if o.get('observation_provenance') == 'accepted_direct'
+                   and len(o['text'].split()) > 1 and _norm(o['text'].split()[-1]) == full}
+        if len(phrases) != 1:
+            continue
+        phrase = next(iter(phrases))
+        samples = {float(o['timestamp']): o for o in obs if _norm(o['text']) == phrase}
+        if len(samples) < 2:
+            continue
+        boxes = [o['bbox'] for o in samples.values()]
+        if any(not (0 <= x < z <= sw and 0 <= y < w <= sh) for x,y,z,w in boxes):
+            continue
+        if any(other is not row and
+               (other.get('source_position_target') or other.get('composition_region_anchor') or {}).get('source_event_id') == event['event_id']
+               and row['start_frame'] < other['start_frame']+other['duration']
+               and other['start_frame'] < row['start_frame']+row['duration'] for other in rows):
+            continue
+        candidates = []
+        for peer_id,peer in by_id.items():
+            prior = peer.get('source_position_target') or {}
+            if not prior.get('composition_pattern_id') or peer is row:
+                continue
+            peer_event = event_by_id.get(prior.get('source_event_id')) or {}
+            peer_obs = {float(o['timestamp']): o for o in peer_event.get('observations', [])
+                        if _norm(o.get('text') or '') == _norm(peer['text'])
+                        and o.get('observation_provenance') in {'accepted_direct','accepted_refined'}
+                        and o.get('bbox') and len(o['bbox']) == 4
+                        and peer['start_frame'] <= float(o['timestamp'])*fps < peer['start_frame']+peer['duration']}
+            edges = []
+            for ts in sorted(samples.keys() & peer_obs.keys()):
+                x,y,z,w = [v*scale for v,scale in zip(peer_obs[ts]['bbox'], (sx,sy,sx,sy))]
+                a,b,c,d = prior['bbox_xyxy_px']
+                extent = min(d-b,w-y)
+                if extent <= 0 or z <= x:
+                    continue
+                dx,dy = (a+c-x-z)/2, (b+d-y-w)/2
+                if prior.get('position_anchor_mode') == 'center_x_visible_bottom_y':
+                    dy = d-w
+                if (hypot(dx,dy) > .5*extent or abs(log((c-a)/(z-x))) > .15
+                        or abs(log((d-b)/(w-y))) > .15):
+                    continue
+                l,t,r,bot = samples[ts]['bbox']
+                # Separate vertical rows, not two ambiguous owners of the
+                # same OCR region. No global collision/overlap rule.
+                if not (t*sy >= w or bot*sy <= y):
+                    continue
+                edges.append((ts,l*sx+dx,t*sy+dy,r*sx+dx,bot*sy+dy,extent))
+            if len(edges) < 2:
+                continue
+            med = [median(e[i] for e in edges) for i in range(1,5)]
+            if any(hypot(e[3]-med[2],e[4]-med[3]) > .5*e[5] for e in edges):
+                continue
+            if not (0 <= med[0] < med[2] <= sw*sx and 0 <= med[1] < med[3] <= sh*sy):
+                continue
+            candidates.append((peer_id,prior,edges,med))
+        if not candidates:
+            continue
+        # If multiple full peers propose incompatible edges, leave unknown.
+        candidates.sort(key=lambda c: (-len(c[2]), c[0]))
+        peer_id,prior,edges,bbox = candidates[0]
+        if any(hypot(c[3][2]-bbox[2],c[3][3]-bbox[3]) > .15*min(e[5] for e in edges)
+               for c in candidates[1:]):
+            continue
+        timestamps = [e[0] for e in edges]
+        target = {'bbox_xyxy_px': bbox, 'source_bbox_xyxy_px': list(samples[timestamps[0]]['bbox']),
+                  'source_event_id': event['event_id'], 'timestamp': timestamps[0],
+                  'coordinate_space': 'timeline_pixels_top_left',
+                  'basis': 'repeated_compound_suffix_relative_right_bottom_proxy',
+                  'geometry_confidence': 'provisional_position_only',
+                  'position_anchor_mode': 'right_x_visible_bottom_y',
+                  'relative_anchor_pattern_id': prior['composition_pattern_id'],
+                  'anchor_member_ids': [peer_id], 'support_timestamps': timestamps,
+                  'observed_compound_texts': [samples[t]['text'] for t in timestamps]}
+        row['composition_region_anchor'] = target
+        result.setdefault('relative_region_fallbacks', []).append({'ordinal': row['ordinal'], 'id': cue['id'],
+            'text': row['text'], 'mode': 'provisional_suffix_right_bottom', 'target': target})
+
+    # Last resort: a final, unique visual owner can still have a stable OCR
+    # region even when its label differs in casing/punctuation, or the OCR
+    # joined adjacent words. Font-review groups must not own this geometry.
+    # These are region anchors, not independent glyph measurements.
+    unresolved = {str(v.get('id')) for v in
+                  ((authority.get('lifecycle') or {}).get('visual_compositions') or {}).get('visual_ownership_unresolved', [])}
+    for cue in authority.get('execution') or []:
+        row = by_id.get(cue['id']) or {}
+        identity = cue.get('visual_event_identity')
+        matches = owner_events.get(identity, [])
+        if (not row.get('style_id') or not identity or owners[identity] != 1
+                or str(cue['id']) in unresolved or len(matches) != 1
+                or any(row.get(k) for k in ('source_position_target', 'composition_partial_anchor', 'composition_region_anchor'))):
+            continue
+        event = matches[0]
+        if event.get('role') != 'spoken_caption':
+            continue
+        full = _norm(row['text'])
+        if not full:
+            continue
+        observed = {}
+        for obs in event.get('observations', []):
+            ts = float(obs['timestamp'])
+            if (not cue['start_frame'] <= ts*fps < cue['end_frame']
+                    or obs.get('observation_provenance') not in {'accepted_direct', 'accepted_refined'}):
+                continue
+            box = obs.get('bbox') or []
+            if len(box) == 4 and 0 <= box[0] < box[2] <= sw and 0 <= box[1] < box[3] <= sh:
+                observed[ts] = obs
+        if len(observed) < 2:
+            continue
+        samples = {ts:o for ts,o in observed.items() if _norm(o.get('text') or '') == full}
+        mode = 'center'
+        if len(samples) < 2 or len(samples)*2 <= len(observed):
+            # A clearly delimited edge word can reuse a stable compound-row
+            # edge, never the whole region center or its width as word size.
+            if len(row['text'].split()) != 1 or len(full) < 3 or _norm(event.get('text') or '') != full:
+                continue
+            direct = {ts:o for ts,o in observed.items() if o.get('observation_provenance') == 'accepted_direct'}
+            phrases = Counter()
+            for o in direct.values():
+                words = o['text'].split()
+                if len(words) < 2:
+                    continue
+                if _norm(words[0]) == full and _norm(words[-1]) != full:
+                    phrases[(_norm(o['text']), 'left')] += 1
+                elif _norm(words[-1]) == full and _norm(words[0]) != full:
+                    phrases[(_norm(o['text']), 'right')] += 1
+            if len(phrases) != 1:
+                continue
+            (phrase, mode), count = next(iter(phrases.items()))
+            samples = {ts:o for ts,o in direct.items() if _norm(o['text']) == phrase}
+            if count < 2 or len(samples) < 3 or len(samples)*2 <= len(observed):
+                continue
+        # No second co-visible editable owner may already claim this region.
+        if any(other is not row and
+               any((other.get(k) or {}).get('source_event_id') == event['event_id']
+                   for k in ('source_position_target','composition_partial_anchor','composition_region_anchor'))
+               and row['start_frame'] < other['start_frame']+other['duration']
+               and other['start_frame'] < row['start_frame']+row['duration'] for other in rows):
+            continue
+        boxes = {ts: [v*scale for v,scale in zip(o['bbox'], (sx,sy,sx,sy))] for ts,o in samples.items()}
+        def anchor(box):
+            x,y,z,w = box
+            return (x if mode == 'left' else z if mode == 'right' else (x+z)/2,
+                    w if mode != 'center' else (y+w)/2)
+        heights = [b[3]-b[1] for b in boxes.values()]
+        widths = [b[2]-b[0] for b in boxes.values()]
+        h, w = median(heights), median(widths)
+        if mode != 'center' and w < 2*h:
+            continue
+        ax,ay = (median(anchor(b)[i] for b in boxes.values()) for i in (0,1))
+        # Select a real observation near the median pose; reject motion or
+        # inconsistent bounds rather than inventing a fixed composition.
+        stable = {ts:b for ts,b in boxes.items() if hypot(anchor(b)[0]-ax,anchor(b)[1]-ay) <= .5*h
+                  and abs(log((b[3]-b[1])/h)) <= .30 and abs(log((b[2]-b[0])/w)) <= .30}
+        if len(stable) < (2 if mode == 'center' else 3) or len(stable)*2 <= len(observed):
+            continue
+        ts,bbox = min(stable.items(), key=lambda item: (hypot(anchor(item[1])[0]-ax,anchor(item[1])[1]-ay),item[0]))
+        # A partial word cannot be larger than its observed entire row. This
+        # is only a conservative upper bound for the estimated native size.
+        target = {'bbox_xyxy_px': bbox, 'source_bbox_xyxy_px': list(samples[ts]['bbox']),
+                  'source_event_id': event['event_id'], 'timestamp': ts,
+                  'coordinate_space': 'timeline_pixels_top_left',
+                  'basis': 'repeated_owned_whole_region_proxy' if mode == 'center' else 'repeated_owned_compound_row_edge_proxy',
+                  'geometry_confidence': 'provisional_region_geometry',
+                  'support_timestamps': sorted(stable),
+                  'observed_texts': sorted({samples[t]['text'] for t in stable}),
+                  'size_upper_bound_px': [max(b[2]-b[0] for b in stable.values()), max(b[3]-b[1] for b in stable.values())]}
+        if mode == 'right':
+            target['position_anchor_mode'] = 'right_x_visible_bottom_y'
+        if mode == 'left':
+            row['composition_partial_anchor'] = target
+        else:
+            row['composition_region_anchor'] = target
+        result.setdefault('relative_region_fallbacks', []).append({'ordinal': row['ordinal'], 'id': cue['id'],
+            'text': row['text'], 'mode': 'provisional_owned_'+mode, 'target': target})
+
     return result
 
 
@@ -875,6 +1218,220 @@ def _source_fills_from_ocr_python(root: Path, reel: str, rows: list[dict], group
     return result
 
 
+def _attach_temporal_masks(root: Path, reel: str, rows: list[dict], compiler: dict,
+                           occlusion: dict, tree: ET.Element, fps: float) -> dict:
+    """Authorize only masks belonging to a final visual owner at a proved frame.
+
+    Source masks never become a timeline-wide foreground overlay. Transcript
+    reference equality, adjacent captions and rejected aliases are insufficient.
+    """
+    result = {'basis': 'final_visual_identity_and_temporal_layer_evidence',
+              'authorized_captions': 0, 'authorized_frames': 0, 'rejected': [], 'rows': [],
+              'native_results': []}
+    inputs = compiler.get('inputs') or {}
+    oi = occlusion.get('inputs') or {}
+    vi = occlusion.get('video_info') or {}
+    events = occlusion.get('occlusion_events') or []
+    execution = (compiler.get('caption_authority') or {}).get('execution') or []
+    # Reject historical assets without explicit input provenance. The existing
+    # compiler binds the source video and OCR document to this exact FCPXML.
+    if (occlusion.get('ok') is not True or (occlusion.get('partial') or {}).get('stopped_early')
+            or not inputs.get('source_video_sha256') or not inputs.get('caption_style_sha256')
+            or oi.get('video_sha256') != inputs['source_video_sha256']
+            or oi.get('caption_style_sha256') != inputs['caption_style_sha256']):
+        result['basis'] = 'missing_or_stale_occlusion_input_authority'
+        return result
+    if not rows:
+        return result
+    width, height = rows[0]['frame_width'], rows[0]['frame_height']
+    sw, sh = vi.get('width'), vi.get('height')
+    if (not isinstance(sw, int) or not isinstance(sh, int) or min(sw, sh) <= 0
+            or abs(float(vi.get('fps') or 0) - fps) > 1e-4
+            or abs(sw - sh * width / height) > 1):
+        result['basis'] = 'mask_timebase_or_full_frame_geometry_unverified'
+        return result
+    # The canonical clone uses the same proxy at source time == record time.
+    # Do not silently use source-indexed masks for a retimed/cropped timeline.
+    video_assets = [a for a in tree.findall('./resources/asset') if a.get('hasVideo') == '1']
+    refs = {a.get('id') for a in video_assets}
+    clips = [c for c in tree.findall('.//sequence/spine//asset-clip') if c.get('ref') in refs]
+    if (len(video_assets) != 1 or len(refs) != 1 or not clips
+            or _time(video_assets[0].get('start') or '0s') != 0
+            or abs(_time(video_assets[0].get('duration') or '0s') * fps - vi.get('frame_count', 0)) > 1e-4
+            or any(
+            _time(c.get('start') or '0s') != _time(c.get('offset') or '0s')
+            or any(t.tag in {'timeMap', 'adjust-transform', 'adjust-crop', 'adjust-conform', 'adjust-orientation'}
+                   for t in c) for c in clips)):
+        result['basis'] = 'source_to_timeline_frame_mapping_unverified'
+        return result
+    # Same aspect with at most one proxy pixel of encoder rounding, but never
+    # an arbitrary resize or a different media source.
+    proxy = root / 'media' / f'{reel}_proxy.mp4'
+    if not proxy.is_file() or _sha(proxy) != inputs['source_video_sha256']:
+        result['basis'] = 'current_proxy_does_not_match_compiler_source'
+        return result
+    # Bind by the same final title key used by the composition planner.
+    by_key = {}
+    for c in execution:
+        key = (c['text'], c['start_frame'], c['end_frame'], c['lane'])
+        by_key.setdefault(key, []).append(c)
+    owners = {}
+    for row in rows:
+        key = (row['text'], row['start_frame'], row['start_frame'] + row['duration'], row['lane'])
+        matches = by_key.get(key, [])
+        if len(matches) == 1 and matches[0].get('visual_event_identity'):
+            owners.setdefault(matches[0]['visual_event_identity'], []).append(row)
+    mask_root = root / 'data' / reel / 'analysis' / 'foreground_masks'
+    for e in events:
+        asset = e.get('mask_asset') or {}
+        if not asset.get('requested'):
+            continue
+        event_id = e.get('caption_event_id')
+        identity = e.get('visual_event_identity')
+        match = owners.get(identity, [])
+        def reject(reason):
+            result['rejected'].append({'event_id': event_id, 'visual_event_identity': identity, 'reason': reason})
+        if len(match) != 1 or not identity:
+            reject('no_unique_final_visual_owner'); continue
+        row = match[0]
+        # A mask is meaningful only at the geometry measured for this visual
+        # owner. A guessed position or another occurrence is not authority.
+        target = row.get('source_position_target') or {}
+        if (target.get('source_event_id') != event_id
+                or _norm(e.get('text') or '') != _norm(row['text'])
+                or e.get('exclude_from_caption_occlusion_editor')):
+            reject('caption_geometry_or_identity_unverified'); continue
+        if (asset.get('complete') is not True or asset.get('errors')
+                or asset.get('temporal_layer_basis') != 'consecutive_stable_same_shot_frames_existing_strict_layer_classifier'
+                or asset.get('mask_encoding') != 'grayscale_u8_0_background_255_foreground'
+                or [asset.get('width'), asset.get('height')] != [sw, sh]):
+            reject('mask_asset_or_temporal_authority_unverified'); continue
+        a, b = asset.get('source_frame_start'), asset.get('source_frame_end_exclusive')
+        if (not isinstance(a, int) or not isinstance(b, int) or not 0 <= a < b <= vi.get('frame_count', 0)
+                or b-a != asset.get('frame_count_written')):
+            reject('mask_frame_range_unverified'); continue
+        frames = asset.get('foreground_over_text_frames') or []
+        if not all(type(f) is int and a <= f < b for f in frames):
+            reject('invalid_temporal_mask_frames'); continue
+        frames = sorted(set(frames) & set(range(row['start_frame'], row['start_frame'] + row['duration'])))
+        if not frames:
+            reject('no_confirmed_behind_frames_in_final_window'); continue
+        name = asset.get('event_dir_name') or ''
+        folder = (mask_root / name).resolve()
+        if not name or folder.parent != mask_root.resolve():
+            reject('invalid_mask_asset_path'); continue
+        manifest = folder / 'manifest.json'
+        if not manifest.is_file():
+            reject('missing_mask_manifest'); continue
+        m = _json(manifest)
+        if (m.get('caption_event_id') != event_id or float(m.get('fps') or 0) != fps
+                or any(m.get(k) != asset.get(k) for k in ('source_frame_start', 'source_frame_end_exclusive',
+                            'foreground_over_text_frames', 'temporal_layer_basis', 'complete', 'width', 'height'))
+                or any(not (folder / f'mask_{f:06d}.png').is_file() for f in frames)):
+            reject('mask_manifest_or_frames_mismatch'); continue
+        if row.get('temporal_mask'):
+            # Never combine competing mask assets for an ambiguous identity.
+            raise ValueError(f'conflicting_temporal_mask_assets:{identity}')
+        row['temporal_mask'] = {'event_id': event_id, 'visual_event_identity': identity,
+                                'frames': frames, 'mask_folder': str(folder), 'source_size': [sw, sh]}
+        result['rows'].append({'ordinal': row['ordinal'], 'text': row['text'],
+                               'visual_event_identity': identity, 'frames': frames})
+    result['authorized_captions'] = len(result['rows'])
+    result['authorized_frames'] = sum(len(r['frames']) for r in result['rows'])
+    return result
+
+
+def _prepare_visibility_sequences(root: Path, reel: str, rows: list[dict]) -> dict:
+    """Use the same OCR environment and existing native RGBA carrier format.
+
+    Each sequence is clip-local: 255 where this caption may be drawn, 0 under
+    the foreground ONLY on explicitly authorized frames. No source RGB pixels.
+    """
+    import cv2
+    import numpy as np
+    prepared = {}
+    for row in rows:
+        mask = row['temporal_mask']
+        folder = Path(mask['mask_folder'])
+        w, h = row['frame_width'], row['frame_height']
+        sw, sh = mask['source_size']
+        start, duration = row['start_frame'], row['duration']
+        frames = set(mask['frames'])
+        digest = hashlib.sha256(json.dumps([start, duration, w, h, sorted(frames)]).encode())
+        raw = {}
+        for f in sorted(frames):
+            path = folder / f'mask_{f:06d}.png'
+            data = path.read_bytes(); digest.update(data)
+            fg = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)
+            if (fg is None or fg.shape != (sh, sw) or fg.dtype != np.uint8
+                    or not np.all((fg == 0) | (fg == 255))):
+                raise ValueError(f'invalid_foreground_mask:{path}')
+            raw[f] = fg
+        out = root / 'data' / reel / 'analysis' / 'f09_visibility_masks' / digest.hexdigest()
+        out.mkdir(parents=True, exist_ok=True)
+        for local in range(duration):
+            f = start + local
+            visible = (255 - cv2.resize(raw[f], (w, h), interpolation=cv2.INTER_NEAREST)
+                       if f in frames else np.full((h, w), 255, dtype=np.uint8))
+            # All channels carry the same binary visibility values, including alpha.
+            rgba = cv2.merge([visible, visible, visible, visible])
+            path = out / f'rgba_{local:06d}.png'
+            ok, png = cv2.imencode('.png', rgba)
+            if not ok:
+                raise RuntimeError(f'visibility_sequence_encode_failed:{path}')
+            if path.exists():
+                if path.read_bytes() != png.tobytes():
+                    raise RuntimeError(f'visibility_sequence_existing_bytes_differ:{path}')
+            else:
+                path.write_bytes(png.tobytes())
+        prepared[str(row['ordinal'])] = str(out)
+    return prepared
+
+
+def _visibility_sequences_from_ocr_python(root: Path, reel: str, rows: list[dict]) -> dict:
+    import subprocess
+    import sys
+    if not rows:
+        return {}
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from video_cloner.config import RuntimeConfig
+    config = RuntimeConfig.load(root)
+    proc = subprocess.run([str(config.python_ocr), str(Path(__file__).resolve()), '--prepare-visibility-sequences'],
+                          input=json.dumps({'root': str(root), 'reel': reel, 'rows': rows}),
+                          capture_output=True, text=True, encoding='utf-8', cwd=str(root))
+    if proc.returncode != 0:
+        raise RuntimeError(f'visibility_sequence_preparation_failed:{proc.stderr[-1500:]}')
+    result = json.loads(proc.stdout)
+    if set(result) != {str(r['ordinal']) for r in rows}:
+        raise RuntimeError('visibility_sequence_preparation_incomplete')
+    return result
+
+
+def _import_visibility_carrier(pool: Any, flash: Any, folder: Path, duration: int, fps: float) -> dict:
+    # Reuse the proven image sequence import + native source index contract.
+    imported = flash.safe_call(pool, 'ImportMedia', [{'FilePath': str(folder / 'rgba_%06d.png'),
+                                'StartIndex': 0, 'EndIndex': duration - 1}], default=None)
+    items = list(imported) if isinstance(imported, (list, tuple)) else ([imported] if imported is not None else [])
+    if len(items) != 1:
+        raise RuntimeError('visibility_carrier_import_failed')
+    item = items[0]
+    for key, value in (('Video Frame Rate', f'{fps:g}'), ('FPS', f'{fps:g}'),
+                       ('Alpha mode', 'Straight'), ('Alpha Mode', 'Straight')):
+        flash.safe_call(item, 'SetClipProperty', key, value, default=None)
+    props = flash.safe_call(item, 'GetClipProperty', default={}) or {}
+    path = str(next((props.get(k) for k in ('File Path', 'FilePath', 'Path') if props.get(k)), ''))
+    if (str(folder).replace('\\', '/').casefold() not in path.replace('\\', '/').casefold()
+            or not flash.numeric_close(next((props[k] for k in ('Video Frame Rate', 'FPS', 'Frame Rate')
+                                             if props.get(k) not in (None, '')), None), fps, .001)
+            or str(props.get('Alpha mode') or props.get('Alpha Mode') or '').casefold() != 'straight'
+            or flash.as_int(props.get('Start'), -1) != 0
+            or flash.as_int(props.get('End'), -1) != duration - 1
+            or flash.as_int(props.get('Frames'), -1) != duration):
+        raise RuntimeError(f'visibility_carrier_media_unverified:{props!r}')
+    return {'ok': True, 'media_pool_item': item, 'source_start': 0, 'source_video_pixels_possible': False}
+
+
 def _native_text_rect(text: Any, frame: int, width: int, height: int) -> tuple[float, float, float, float]:
     out = text.FindMainOutput(1)
     if out is None:
@@ -910,7 +1467,7 @@ def _font_options(style_id: str, groups: dict, profiles: dict) -> list[dict]:
             return
         if not any((o['font'], o['face']) == (family, face) for o in options):
             options.append({'font': family, 'face': face, 'source': source, 'group': group})
-    add(pair['candidate'], 'editor_primary', style_id)
+    add(pair['candidate'], 'editor_group_fallback' if pair.get('selected_from_style_id', style_id) != style_id else 'editor_primary', pair.get('selected_from_style_id', style_id))
     rank = pair.get('fallback_rank')
     if rank is not None:
         candidates = profiles.get(style_id, {}).get('top_three_combinations') or []
@@ -979,6 +1536,12 @@ def _fit_static_size(flash: Any, text: Any, comp: Any, row: dict, seed: float,
                           native_before_px=[w,h], measured_scale=ratio)
             try:
                 after = _native_text_bounds(text, frame, row['frame_width'], row['frame_height'])
+                # A materially changed Size with unchanged glyph bounds is stale
+                # renderer evidence, not permission to retain an oversized trial.
+                materially_changed = abs(log(ratio)) > log(1.15)
+                unchanged = all(abs(a-b) <= max(2., .03*b) for a,b in zip(after, (w,h)))
+                if materially_changed and unchanged:
+                    raise ValueError('native_size_response_stale')
                 result['native_after_px'] = list(after)
                 result['width_ratio_after'] = after[0]/target['width_px']
                 result['height_ratio_after'] = after[1]/target['height_px']
@@ -989,7 +1552,15 @@ def _fit_static_size(flash: Any, text: Any, comp: Any, row: dict, seed: float,
                         calibration_ratio = sqrt((calibration['width_px']/w) * (calibration['height_px']/h))
                         group_scales.setdefault(group, []).append(calibration_ratio)
             except Exception as exc:
-                result['post_measurement_error'] = f'{type(exc).__name__}: {exc}'
+                _write(flash, text, 'Size', seed, row['ordinal'])
+                result.update(basis='native_size_trial_reverted_unverified',
+                              final_fusion_size=seed, rejected_fusion_size=size,
+                              post_measurement_error=f'{type(exc).__name__}: {exc}')
+                # Preserve the measured source target, but do not authorize a
+                # spatial mask or calibration from the failed size trial.
+                result.pop('native_after_px', None)
+                result.pop('width_ratio_after', None)
+                result.pop('height_ratio_after', None)
             return result
     # No trustworthy matching observation: preserve the individual old size
     # proportions, using only calibration learned in this same run. Not measured.
@@ -1004,6 +1575,34 @@ def _fit_static_size(flash: Any, text: Any, comp: Any, row: dict, seed: float,
         _write(flash, text, 'Size', size, row['ordinal'])
         result['final_fusion_size'] = size
     result['basis'] = basis
+    # Newly recovered provisional regions may bound the estimated glyph size
+    # without contributing a fabricated font calibration. Never enlarge it.
+    region = row.get('composition_region_anchor') or row.get('composition_partial_anchor') or {}
+    limit = region.get('size_upper_bound_px')
+    if target is None and limit:
+        frame = int((comp.GetAttrs() or {}).get('COMPN_RenderStart', 0)) + row['duration']//2
+        try:
+            w,h = _native_text_bounds(text, frame, row['frame_width'], row['frame_height'])
+        except Exception as exc:
+            result['region_size_limit'] = {'basis': 'unmeasured', 'reason': str(exc)}
+            return result
+        # Allow OCR padding/edge uncertainty; preserve uniform scale.
+        ratio = min(1., 1.15*limit[0]/w, 1.15*limit[1]/h)
+        if ratio < 1:
+            previous = result['final_fusion_size']
+            try:
+                _write(flash, text, 'Size', previous*ratio, row['ordinal'])
+                aw,ah = _native_text_bounds(text, frame, row['frame_width'], row['frame_height'])
+                if (aw > 1.15*limit[0]+2 or ah > 1.15*limit[1]+2
+                        or max(aw/w,ah/h) >= 1):
+                    raise ValueError('provisional_region_size_limit_not_verified')
+            except Exception as exc:
+                _write(flash, text, 'Size', previous, row['ordinal'])
+                result['region_size_limit'] = {'basis': 'reverted', 'reason': str(exc)}
+            else:
+                result.update(final_fusion_size=previous*ratio,
+                              region_size_limit={'basis': 'provisional_region_upper_bound', 'limit_px': limit,
+                                                 'native_before_px': [w,h], 'native_after_px': [aw,ah]})
     return result
 
 
@@ -1015,7 +1614,8 @@ def _fit_static_position(text: Any, comp: Any, row: dict, center: list[float],
     static placement only, not a reconstruction of source position animation.
     """
     partial = row.get('composition_partial_anchor') if not row.get('source_position_target') else None
-    target = row.get('source_position_target') or partial
+    region = row.get('composition_region_anchor') if not row.get('source_position_target') and not partial else None
+    target = row.get('source_position_target') or partial or region
     result = {'basis': 'legacy_fcpxml_position_unverified', 'source_target': target,
               'seed_center': list(center), 'final_center': list(center)}
     if target is None:
@@ -1025,12 +1625,21 @@ def _fit_static_position(text: Any, comp: Any, row: dict, center: list[float],
     frame = int((comp.GetAttrs() or {}).get('COMPN_RenderStart', 0)) + row['duration']//2
     x1,y1,x2,y2 = target['bbox_xyxy_px']
     tx,ty = (x1+x2)/2, height-(y1+y2)/2
-    bottom_aligned = bool(partial or target.get('position_anchor_mode') == 'center_x_visible_bottom_y')
+    suffix = bool(region and target.get('position_anchor_mode') == 'right_x_visible_bottom_y')
+    bottom_aligned = bool(partial or suffix or target.get('position_anchor_mode') == 'center_x_visible_bottom_y')
+    composition_target = bool(target.get('composition_pattern_id') or region)
     success_basis = ('native_dod_partial_prefix_anchor' if partial else
-                     'native_dod_coupled_row_bottom_proxy' if bottom_aligned else None)
+                     'native_dod_provisional_suffix_right_bottom' if suffix else
+                     'native_dod_coupled_row_bottom_proxy' if bottom_aligned else
+                     'native_dod_provisional_composition_region_center' if region else None)
+    def anchor(l,b,r,t):
+        return (l if partial else r if suffix else (l+r)/2), (b if bottom_aligned else (b+t)/2)
     if partial:
         tx,ty = x1,height-y2
         result['target_left_bottom_px'] = [tx,ty]
+    elif suffix:
+        tx,ty = x2,height-y2
+        result['target_right_bottom_px'] = [tx,ty]
     elif bottom_aligned:
         ty = height-y2
         result['target_center_x_bottom_y_px'] = [tx,ty]
@@ -1041,7 +1650,7 @@ def _fit_static_position(text: Any, comp: Any, row: dict, center: list[float],
     except Exception as exc:
         result['reason'] = f'native_measurement_failed:{type(exc).__name__}:{exc}'
         return result
-    cx,cy = (l if partial else (l+r)/2), (b if bottom_aligned else (b+t)/2)
+    cx,cy = anchor(l,b,r,t)
     dx,dy = tx-cx,ty-cy
     error = hypot(dx,dy)
     result.update(native_before_lbrt=[l,b,r,t], error_before_px=error)
@@ -1056,12 +1665,12 @@ def _fit_static_position(text: Any, comp: Any, row: dict, center: list[float],
     try:
         style_writer(text, {'Center': proposed})
         al,ab,ar,at = _native_text_rect(text, frame, width, height)
-        acx,acy = (al if partial else (al+ar)/2), (ab if bottom_aligned else (ab+at)/2)
+        acx,acy = anchor(al,ab,ar,at)
         after_error = hypot(tx-acx, ty-acy)
         # A pure translation must not resize text or increase position error.
         # Allow raster rounding at the native bounds, not arbitrary offsets.
         if after_error >= error or abs((ar-al)-(r-l)) > 2 or abs((at-ab)-(t-b)) > 2:
-            if target.get('composition_pattern_id'):
+            if composition_target:
                 result['rejected_translation'] = {'center': proposed, 'bounds_lbrt': [al,ab,ar,at],
                                                   'error_px': after_error}
             raise ValueError('native_translation_did_not_preserve_geometry_or_improve_position')
@@ -1071,7 +1680,7 @@ def _fit_static_position(text: Any, comp: Any, row: dict, center: list[float],
         # extent check or turn an unverified legacy placement into a pass.
         style_writer(text, {'Center': list(center)})
         result['reason'] = f'position_correction_reverted:{type(exc).__name__}:{exc}'
-        if not target.get('composition_pattern_id'):
+        if not composition_target:
             return result
         best = list(center)
         best_error = error
@@ -1079,7 +1688,7 @@ def _fit_static_position(text: Any, comp: Any, row: dict, center: list[float],
         attempts = []
         for fraction in (.5, 1.):
             bl,bb,br,bt = best_bounds
-            bx,by = (bl if partial else (bl+br)/2), (bb if bottom_aligned else (bb+bt)/2)
+            bx,by = anchor(bl,bb,br,bt)
             candidate = [best[0]+fraction*(tx-bx)/width, best[1]+fraction*(ty-by)/height]
             if not all(0 <= v <= 1 for v in candidate):
                 break
@@ -1087,7 +1696,8 @@ def _fit_static_position(text: Any, comp: Any, row: dict, center: list[float],
                 style_writer(text, {'Center': candidate})
                 bounds = _native_text_rect(text, frame, width, height)
                 cl,cb,cr,ct = bounds
-                measured = hypot(tx-(cl if partial else (cl+cr)/2), ty-(cb if bottom_aligned else (cb+ct)/2))
+                ax,ay = anchor(cl,cb,cr,ct)
+                measured = hypot(tx-ax, ty-ay)
                 attempts.append({'center': candidate, 'bounds_lbrt': list(bounds), 'error_px': measured})
                 if measured < best_error and abs((cr-cl)-(r-l)) <= 2 and abs((ct-cb)-(t-b)) <= 2:
                     best,best_error,best_bounds = candidate,measured,bounds
@@ -1101,7 +1711,8 @@ def _fit_static_position(text: Any, comp: Any, row: dict, center: list[float],
             return result
         try:
             al,ab,ar,at = _native_text_rect(text, frame, width, height)
-            after_error = hypot(tx-(al if partial else (al+ar)/2), ty-(ab if bottom_aligned else (ab+at)/2))
+            ax,ay = anchor(al,ab,ar,at)
+            after_error = hypot(tx-ax, ty-ay)
             if after_error >= error or abs((ar-al)-(r-l)) > 2 or abs((at-ab)-(t-b)) > 2:
                 raise ValueError('retry_geometry_not_verified')
         except Exception as retry_exc:
@@ -1112,7 +1723,7 @@ def _fit_static_position(text: Any, comp: Any, row: dict, center: list[float],
         result.pop('reason', None)
     # A partial improvement is useful, but a residual cannot be reported as
     # a verified composition target, whether the first write or retry helped.
-    if target.get('composition_pattern_id') and after_error > 1:
+    if composition_target and after_error > 1:
         result.update(final_center=proposed, native_after_lbrt=[al,ab,ar,at],
                       error_after_px=after_error, basis='native_dod_composition_partial_translation',
                       reason='composition_target_residual_unresolved')
@@ -1120,6 +1731,70 @@ def _fit_static_position(text: Any, comp: Any, row: dict, center: list[float],
     result.update(basis=success_basis or 'native_dod_translated_to_source_ocr_center', final_center=proposed,
                   native_after_lbrt=[al,ab,ar,at], error_after_px=after_error)
     return result
+
+
+def _recover_native_geometry(flash: Any, text: Any, comp: Any, row: dict, writes: dict,
+                             style_writer: Any, size_fit: dict, position_fit: dict) -> tuple[dict, dict, list]:
+    """Only after invalid final DoD: keep the proven font, recover a measured visible pose."""
+    width, height = row['frame_width'], row['frame_height']
+    frame = int((comp.GetAttrs() or {}).get('COMPN_RenderStart', 0)) + row['duration']//2
+    ordinal = row['ordinal']
+    # The same centered size already succeeded in the native font probe.
+    probe_size = min(0.02, 0.8 / max(1, len(row['text'])))
+    centered = [0.5, 0.5]
+    style_writer(text, {'Size': probe_size, 'Center': centered})
+    w, h = _native_text_bounds(text, frame, width, height)
+    target = row.get('source_size_target')
+    if target:
+        ratio = sqrt((target['width_px']/w) * (target['height_px']/h))
+        # In recovery only, do not exceed either observed extent. A selected
+        # face with different proportions must not grow into an invalid DoD.
+        ratio = min(ratio, target['width_px']/w, target['height_px']/h)
+    else:
+        ratio = float(size_fit.get('final_fusion_size', writes['Size']))/probe_size
+    ratio = min(ratio, .90*width/w, .90*height/h)
+    if not isfinite(ratio) or ratio <= 0:
+        ratio = 1.0
+    candidate = probe_size * ratio
+    # Keep a last known good measurement; reduce oversized/invalid trials.
+    attempts = []
+    for size in dict.fromkeys((candidate, candidate*.75, candidate*.5, probe_size)):
+        _write(flash, text, 'Size', size, ordinal)
+        try:
+            bounds = _native_text_rect(text, frame, width, height)
+        except ValueError as exc:
+            attempts.append({'size': size, 'error': str(exc)})
+            continue
+        break
+    else:
+        raise ValueError(f'native_geometry_recovery_failed:{ordinal}:{attempts!r}')
+    recovered_size = {'basis': 'native_dod_recovered_from_valid_centered_probe',
+                      'source_target': target, 'seed_fusion_size': writes['Size'],
+                      'final_fusion_size': size, 'native_after_px': [bounds[2]-bounds[0], bounds[3]-bounds[1]],
+                      'replaced_fit': size_fit, 'rejected_trials': attempts}
+    # Reuse the production anchor fitter. For an unmeasured caption, try its
+    # original placement rather than replacing every fallback with a center.
+    if row.get('source_position_target') or row.get('composition_partial_anchor') or row.get('composition_region_anchor'):
+        recovered_position = _fit_static_position(text, comp, row, centered, style_writer)
+    else:
+        style_writer(text, {'Center': list(writes['Center'])})
+        recovered_position = {'basis': 'legacy_fcpxml_position_unverified',
+                              'source_target': None, 'seed_center': list(writes['Center']),
+                              'final_center': list(writes['Center'])}
+    try:
+        bounds = _native_text_rect(text, frame, width, height)
+    except ValueError:
+        style_writer(text, {'Center': centered})
+        bounds = _native_text_rect(text, frame, width, height)
+        recovered_position = {'basis': 'native_dod_recovered_centered_unverified_position',
+                              'source_target': recovered_position.get('source_target'),
+                              'seed_center': list(writes['Center']), 'final_center': centered,
+                              'reason': 'recovered_size_position_trial_invalid'}
+    # A recovered size/position is not authority for a spatial mask or a
+    # successful exact fit. Keep measured bounds but mark recovery separately.
+    recovered_position['geometry_recovered'] = True
+    recovered_position['replaced_fit'] = position_fit
+    return recovered_size, recovered_position, list(bounds)
 
 
 def _name(obj: Any) -> str:
@@ -1226,7 +1901,8 @@ def _configure_caption(flash: Any, item: Any, row: dict, recipe: dict,
         if canvas is None or text is None or merge is None:
             raise RuntimeError(f'caption_native_tools_missing:{ordinal}')
         def connect_graph():
-            for src, dest, inp in ((canvas, merge, 'Background'), (text, merge, 'Foreground'), (merge, output, 'Input')):
+            connections = [(canvas, merge, 'Background'), (text, merge, 'Foreground'), (merge, output, 'Input')]
+            for src, dest, inp in connections:
                 connected = flash.connect_tool(src, dest, inp)
                 if connected.get('ok') is not True:
                     raise RuntimeError(f'caption_native_connection_failed:{ordinal}:{inp}:{connected!r}')
@@ -1272,7 +1948,32 @@ def _configure_caption(flash: Any, item: Any, row: dict, recipe: dict,
             _write(flash, merge, 'Size', 1.0, ordinal)
             frame = int((comp.GetAttrs() or {}).get('COMPN_RenderStart', 0)) + row['duration']//2
             # Verify the final native glyph bounds before disabling the Basic Title.
-            font_fit['final_bounds_lbrt'] = list(_native_text_rect(text, frame, row['frame_width'], row['frame_height']))
+            try:
+                font_fit['final_bounds_lbrt'] = list(_native_text_rect(text, frame, row['frame_width'], row['frame_height']))
+            except ValueError as exc:
+                if str(exc) != 'empty_full_frame_or_invalid_native_bounds' or size_fit is None:
+                    raise
+                size_fit, position_fit, bounds = _recover_native_geometry(
+                    flash, text, comp, row, writes, oss002_style_writer, size_fit, position_fit)
+                font_fit['final_bounds_lbrt'] = bounds
+                font_fit['geometry_recovery'] = {'reason': str(exc), 'font_preserved': True}
+            if row.get('temporal_mask'):
+                # A misplaced or unmeasured title must not be hidden by a
+                # spatially unrelated silhouette. Keep its unmasked Text+.
+                if (not position_fit.get('geometry_recovered')
+                        and position_fit.get('error_after_px', float('inf')) <= 1
+                        and size_fit and size_fit.get('native_after_px')
+                        and not size_fit.get('post_measurement_error')):
+                    mask_input = flash.find_tool(comp, 'MediaIn')
+                    if mask_input is None:
+                        raise RuntimeError(f'caption_visibility_carrier_missing:{ordinal}')
+                    connected = flash.connect_tool(mask_input, merge, 'EffectMask')
+                    if (connected.get('ok') is not True or flash.connected_output(
+                            flash.find_input_object(merge, 'EffectMask')) is None):
+                        raise RuntimeError(f'caption_visibility_mask_connection_failed:{ordinal}:{connected!r}')
+                    row['temporal_mask_application'] = 'connected_to_caption_merge_effect_mask'
+                else:
+                    row['temporal_mask_application'] = 'unmasked_native_geometry_not_verified'
         else:
             frames = _pop_frame_values(int(row['duration']))
             for channel, pos in (('Blend', 0), ('Size', 1)):
@@ -1305,6 +2006,8 @@ def _configure_caption(flash: Any, item: Any, row: dict, recipe: dict,
                 'shadow_blur_applied': False,
                 'fill_opacity_trial': writes['Alpha1'],
                 'source_alignment': row['alignment'],
+                'temporal_mask': row.get('temporal_mask') if static_only else None,
+                'temporal_mask_application': row.get('temporal_mask_application') if static_only else None,
                 'style_readback': 'oss002_verified'}
     finally:
         if locked:
@@ -1373,6 +2076,20 @@ def run(resolve: Any, context: dict) -> dict:
                     or approvals != payload.get('confirmed_style_groups')):
                 raise ValueError('stale_or_missing_html_caption_assignments')
             profiles = _json(paths['static']).get('visual_proofs_by_profile') or {}
+            for gid, pair in selections['groups'].items():
+                selected_from = pair['static'].get('selected_from_style_id', gid)
+                choices = profiles.get(selected_from, {}).get('top_three_combinations') or []
+                rank = pair['static'].get('rank')
+                if selected_from != gid:
+                    donor = selections['groups'].get(selected_from, {}).get('static') or {}
+                    if (donor.get('selected_from_style_id', selected_from) != selected_from
+                            or donor.get('candidate') != pair['static']['candidate'] or donor.get('rank') != rank
+                            or pair['static'].get('fallback_rank') is not None):
+                        raise ValueError(f'invalid_editor_group_fallback:{gid}')
+                if (type(rank) is not int or not 1 <= rank <= len(choices)
+                        or pair['static']['candidate'] != choices[rank-1]
+                        or choices[rank-1].get('integrated_status') != 'rendered_provisional_complete_candidate'):
+                    raise ValueError(f'stale_or_unrendered_editor_candidate:{gid}')
             native_font_options = {gid: _font_options(gid, selections['groups'], profiles)
                                    for gid in selections['groups']}
         static_doc = _json(paths['static'])
@@ -1403,6 +2120,12 @@ def run(resolve: Any, context: dict) -> dict:
                                                        payload['caption_style_sha256'], reel)
             result['composition_application'] = _attach_coupled_layout_targets(
                 selected_rows, authority, analysis['caption_style_events'], fps, mapping)
+            occ_path = root / 'data' / reel / 'analysis' / f'{reel}_caption_occlusion.json'
+            result['temporal_layer_application'] = _attach_temporal_masks(
+                root, reel, selected_rows, _json(compiler_path) if authority else {},
+                _json(occ_path) if occ_path.is_file() else {}, tree, fps)
+            visibility_folders = _visibility_sequences_from_ocr_python(
+                root, reel, [row for row in selected_rows if row.get('temporal_mask')])
             fills = _source_fills_from_ocr_python(root, reel, selected_rows, selections['groups'], fps)
             for row in selected_rows:
                 row['source_fill'] = fills[str(row['ordinal'])]
@@ -1436,6 +2159,15 @@ def run(resolve: Any, context: dict) -> dict:
             raise RuntimeError('derivative_creation_failed')
         if project.SetCurrentTimeline(derivative) is not True:
             raise RuntimeError('derivative_activation_failed')
+        if static_only:
+            # Native DoD pixels must use the same canvas as the compiled targets.
+            live = [phase6._safe(derivative, 'GetSetting', key, default=None)
+                    for key in ('timelineResolutionWidth', 'timelineResolutionHeight')]
+            actual = [int(value or default) for value, default in zip(live, (1080, 1920))]
+            result['source_geometry_mapping']['resolve_canvas_px'] = actual
+            result['source_geometry_mapping']['resolve_canvas_basis'] = ('timeline_get_setting' if all(live) else 'carrier_default_fallback')
+            if actual != [counts['width'], counts['height']]:
+                raise ValueError(f'live_canvas_differs_from_fcpxml:{actual}:{[counts["width"], counts["height"]]}')
         dup_base = int(derivative.GetStartFrame() or 0)
         dup_basics = native_rep.canary.basic_title_rows(derivative)
         dup_matches = {}
@@ -1465,15 +2197,26 @@ def run(resolve: Any, context: dict) -> dict:
         # Batched per overlay track, no target timeline switching.
         for track in sorted(set(tracks.values())):
             track_rows = [row for row in selected_rows if tracks[row['ordinal']] == track]
-            specs = [{'name': f'VC_F09_CAP_{row["ordinal"]:03d}',
-                      'start_frame': dup_base + row['start_frame'],
-                      'duration_frames': row['duration'], 'ordinal': row['ordinal']}
-                     for row in track_rows]
-            batch = flash.append_flash_carriers(pool, derivative, carrier, specs, track)
-            if batch.get('ok') is not True or len(batch['assigned']) != len(specs):
-                raise RuntimeError(f'caption_batch_append_failed:track_{track}:{batch.get("rows", [])!r}')
-            for spec, item in batch['assigned']:
-                inserted[spec['ordinal']] = item
+            ordinary = [row for row in track_rows if not (static_only and row.get('temporal_mask'))]
+            batches = [(carrier, ordinary)] if ordinary else []
+            for row in track_rows:
+                if static_only and row.get('temporal_mask'):
+                    matte_carrier = _import_visibility_carrier(pool, flash,
+                        Path(visibility_folders[str(row['ordinal'])]), row['duration'], fps)
+                    batches.append((matte_carrier, [row]))
+            for media, batch_rows in batches:
+                specs = [{'name': f'VC_F09_CAP_{row["ordinal"]:03d}',
+                          'start_frame': dup_base + row['start_frame'],
+                          'duration_frames': row['duration'], 'ordinal': row['ordinal']}
+                         for row in batch_rows]
+                batch = flash.append_flash_carriers(pool, derivative, media, specs, track)
+                if batch.get('ok') is not True or len(batch['assigned']) != len(specs):
+                    raise RuntimeError(f'caption_batch_append_failed:track_{track}:{batch.get("rows", [])!r}')
+                for spec, item in batch['assigned']:
+                    inserted[spec['ordinal']] = item
+                    if static_only and any(r['ordinal'] == spec['ordinal'] and r.get('temporal_mask') for r in batch_rows):
+                        if item.SetClipEnabled(False) is False or native_rep.canary._clip_enabled(item) is not False:
+                            raise RuntimeError('visibility_carrier_disable_failed')
         result['carrier_clips_inserted'] = len(inserted)
         applied = []
         if static_only:
@@ -1483,17 +2226,38 @@ def run(resolve: Any, context: dict) -> dict:
         apply_order = sorted(selected_rows, key=lambda r: not bool(r.get('source_size_target'))) if static_only else selected_rows
         for row in apply_order:
             ordinal = row['ordinal']
-            applied.append(_configure_caption(flash, inserted[ordinal], row,
-                                             selections['groups'][row['style_id']],
-                                             native_rep.canary._set_static_style, static_only, group_scales,
-                                             native_font_options[row['style_id']] if static_only else None))
+            try:
+                applied.append(_configure_caption(flash, inserted[ordinal], row,
+                                                 selections['groups'][row['style_id']],
+                                                 native_rep.canary._set_static_style, static_only, group_scales,
+                                                 native_font_options[row['style_id']] if static_only else None))
+            except Exception:
+                result['failed_caption'] = {'ordinal': ordinal, 'text': row['text'], 'style_id': row['style_id'],
+                                            'source_size_target': row.get('source_size_target'),
+                                            'source_position_target': row.get('source_position_target')}
+                raise
+            if static_only and row.get('temporal_mask'):
+                if inserted[ordinal].SetClipEnabled(True) is False or native_rep.canary._clip_enabled(inserted[ordinal]) is not True:
+                    raise RuntimeError(f'visibility_carrier_enable_failed:{ordinal}')
+                layer_status = row.get('temporal_mask_application')
+                result['temporal_layer_application'].setdefault('native_results', []).append(
+                    {'ordinal': ordinal, 'text': row['text'], 'status': layer_status,
+                     'frames': row['temporal_mask']['frames']})
             if static_only:
                 result['font_fits'].append({'ordinal': ordinal, 'text': row['text'], 'style_id': row['style_id'],
+                                            'assignment_status': row['status'],
+                                            'font_evidence_uncertain': row.get('font_evidence_uncertain', False),
+                                            'fallback_source_status': row.get('fallback_source_status'),
+                                            'editor_group_fallback': row.get('editor_group_fallback'),
                                             **applied[-1]['font_fit']})
             old = dup_matches[ordinal]['item']
             if old.SetClipEnabled(False) is False or native_rep.canary._clip_enabled(old) is not False:
                 raise RuntimeError(f'derivative_basic_title_disable_failed:{ordinal}')
             result['applied'] = len(applied)
+        if static_only:
+            layer_report = result['temporal_layer_application']
+            layer_report['connected_captions'] = sum(r['status'] == 'connected_to_caption_merge_effect_mask'
+                                                      for r in layer_report['native_results'])
         result['original_timeline_untouched'] = phase6.timeline_snapshot(source) == source_before
         if not result['original_timeline_untouched']:
             raise RuntimeError('original_timeline_changed')
@@ -1560,8 +2324,10 @@ def run(resolve: Any, context: dict) -> dict:
 
 if __name__ == "__main__":
     import sys
-    if sys.argv[1:] != ["--measure-source-fills"]:
+    operations = {"--measure-source-fills": _measure_source_fills,
+                  "--prepare-visibility-sequences": _prepare_visibility_sequences}
+    if len(sys.argv) != 2 or sys.argv[1] not in operations:
         raise SystemExit("Use the existing Resolve Bridge to apply captions.")
     request = json.load(sys.stdin)
     request["root"] = Path(request["root"])
-    print(json.dumps(_measure_source_fills(**request), ensure_ascii=True))
+    print(json.dumps(operations[sys.argv[1]](**request), ensure_ascii=True))
