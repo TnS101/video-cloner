@@ -77,6 +77,32 @@ def native_face(a,inventory):
         options.append((abs(w-target_weight),name.casefold(),name))
     return min(options)[2] if options else None
 
+def _format_resolution(a,inventory):
+    """Prefer a real same-family face; only synthetic italic is a fallback."""
+    face=native_face(a,inventory)
+    if face is not None:return face,False
+    if a['italic']:
+        upright=dict(a,italic=False)
+        face=native_face(upright,inventory)
+        if face is not None:return face,True
+    return None,False
+
+def _live_font_inventory(resolve,inventory,families):
+    """Fusion's actual style names include faces missed by file-level scans."""
+    result=copy.deepcopy(inventory)
+    try:
+        listed=resolve.Fusion().FontManager.GetFontList()
+        if not isinstance(listed,dict) or not listed:
+            return result,'windows_inventory_only'
+        for family in families:
+            styles=listed.get(family)
+            if isinstance(styles,dict) and styles:
+                known=result.get(family,{})
+                result[family]={name:known.get(name,{}) for name in styles if isinstance(name,str)}
+        return result,'fusion_font_manager'
+    except Exception:
+        return result,'windows_inventory_only'
+
 def diagnostic_plan(template,inventory=None):
     """Project supported operations; do not mutate saved template."""
     ops=[];deferred=copy.deepcopy(template['unresolved_application'])
@@ -84,15 +110,21 @@ def diagnostic_plan(template,inventory=None):
     for original in template['explicit_operations']+template.get('added_operations',[]):
         op=copy.deepcopy(original);a=op['resolved_appearance'];changes=op['editor_changes']
         if not a['hidden'] and (a['bold'] or a['italic']):
-            face=native_face(a,inventory)
+            face,synthetic=_format_resolution(a,inventory)
             if face is None:
-                for field in ('bold','italic'):
-                    if a[field] and field in changes:
-                        deferred.append({'caption_id':op['caption_id'],'ordinal':op['ordinal'],'field':field,'requested':changes[field],'reason':'requested_formatting_has_no_matching_native_face'})
-                        a[field]=op['source_appearance'].get(field,False) if op['ordinal']<=template['source_state_count'] else False
-                        changes.pop(field,None)
-            else:
-                op['native_face']=face
+                # A missing real bold face must not erase a supported italic request.
+                if a['bold']:
+                    deferred.append({'caption_id':op['caption_id'],'ordinal':op['ordinal'],'field':'bold','requested':True,'reason':'requested_bold_has_no_matching_native_face'})
+                    a['bold']=False
+                    changes.pop('bold',None)
+                    face,synthetic=_format_resolution(a,inventory)
+            if face is None:
+                deferred.append({'caption_id':op['caption_id'],'ordinal':op['ordinal'],'field':'italic','requested':a['italic'],'reason':'requested_formatting_has_no_matching_native_face'})
+                a['italic']=False
+                changes.pop('italic',None)
+                face=a['face']
+            op['native_face']=face
+            if synthetic:op['synthetic_italic']=True
         if changes:ops.append(op)
     return ops,deferred
 
@@ -340,6 +372,13 @@ def _apply_one(item,op,canvas,flash,f09,writer,canary):
     for k,v in (('Font',a['font']),('Style',face)):
         read=flash.read_input(text,k,frame)
         _require(read['ok'] and str(read['value'])==v,f'caption {ordinal}: native {k} mismatch {read!r}')
+    if op.get('synthetic_italic'):
+        # Text+ character shear is a native editable synthetic oblique, not a
+        # substitute font. Measure the slanted glyphs in the existing fitter.
+        _require(flash.read_input(text,'CharacterShearX',frame).get('ok'),
+                 f'caption {ordinal}: native CharacterShearX unavailable')
+        result['native_writes']+=writer(text,{'CharacterShearX':0.25})['rows']
+        result['synthetic_italic']={'input':'CharacterShearX','value':0.25,'visual_verification':'required'}
     if {'x','y','w','h','angle','text','font','face','bold','italic'} & changes.keys():
         # Changed effects must not affect the glyph geometry measurement.
         for n,fields in ((2,{'outline','outlineColor','outlineWidth'}),(3,{'shadow','shadowColor','shadowBlur','shadowX','shadowY'})):
@@ -433,6 +472,33 @@ def _new_text(item,op,canvas,flash,f09,writer,canary):
     writer(text,{'Size':.04*factor})
     return _apply_one(item,op,canvas,flash,f09,writer,canary)
 
+def _layer_value_equal(a,b):
+    def normalize(v):
+        if isinstance(v,dict) and set(str(k) for k in v)=={'1','2'}:
+            return [v.get(1,v.get('1')),v.get(2,v.get('2'))]
+        return v
+    return _value_equal(normalize(a),normalize(b),eps=1e-6)
+
+def _layer_comp_compare(flash,old,new,row):
+    """Compare the original static comp at equivalent local frames, not
+    the current Fusion viewer time or exact float serialization."""
+    oc=old.GetFusionCompByIndex(1);nc=new.GetFusionCompByIndex(1)
+    midpoint=(row['end_frame']-row['start_frame'])//2
+    frames=[int((c.GetAttrs() or {}).get('COMPN_RenderStart',0))+midpoint for c in (oc,nc)]
+    for regid,keys in (
+        ('TextPlus',('StyledText','Font','Style','Size','Center','Red1','Green1','Blue1','Enabled2','Enabled3')),
+        ('Merge',('Blend',)),
+        ('Transform',('UseSizeAndAspect','Center','Pivot','XSize','YSize','Angle')),
+    ):
+        before=[t for t in flash.fusion_tools(oc) if flash.fusion_tool_regid(t)==regid]
+        after=[t for t in flash.fusion_tools(nc) if flash.fusion_tool_regid(t)==regid]
+        _require(len(before)==len(after),f'layer comp tool inventory mismatch {row["ordinal"]}:{regid}')
+        for ot,nt in zip(before,after):
+            for k in keys:
+                a=flash.read_input(ot,k,frames[0]);b=flash.read_input(nt,k,frames[1])
+                _require(a.get('ok')==b.get('ok') and _layer_value_equal(a.get('value'),b.get('value')),
+                         f'layer comp readback mismatch {row["ordinal"]}:{regid}.{k}: {a!r} vs {b!r}')
+
 def _apply_layers(project,timeline,flash,phase6,f09,canary,template,states,items,ops,folder):
     tracks={n:flash.item_track_index(timeline,item) for n,item in items.items()}
     ranks,components=_layer_plan(template,states,tracks,ops)
@@ -458,21 +524,11 @@ def _apply_layers(project,timeline,flash,phase6,f09,canary,template,states,items
             created.extend(item for _,item in batch.get('assigned',[]))
             _require(batch.get('ok') is True and len(batch['assigned'])==1,'layer carrier append failed')
             item=batch['assigned'][0][1]
+            _require(flash.item_track_index(timeline,item)==base+rank,'layer carrier track mismatch')
             if original is not None:
                 imported=item.ImportFusionComp(str(path))
                 _require(imported is not None and int(item.GetFusionCompCount() or 0)==1,'caption comp import failed')
-                oldtext=_one_tool(flash,original.GetFusionCompByIndex(1),'TextPlus');newtext=_one_tool(flash,item.GetFusionCompByIndex(1),'TextPlus')
-                for k in ('StyledText','Font','Style','Size','Center','Red1','Green1','Blue1','Enabled2','Enabled3'):
-                    a,b=flash.read_input(oldtext,k),flash.read_input(newtext,k)
-                    _require(a['ok']==b['ok'] and a.get('value')==b.get('value'),f'layer comp readback mismatch {n}:{k}')
-                oldmerge=_one_tool(flash,original.GetFusionCompByIndex(1),'Merge');newmerge=_one_tool(flash,item.GetFusionCompByIndex(1),'Merge')
-                _require(flash.read_input(oldmerge,'Blend').get('value')==flash.read_input(newmerge,'Blend').get('value'),'layer opacity mismatch')
-                for regid,keys in (('Transform',('UseSizeAndAspect','Center','Pivot','XSize','YSize','Angle')),):
-                    oldtools=[t for t in flash.fusion_tools(original.GetFusionCompByIndex(1)) if flash.fusion_tool_regid(t)==regid]
-                    newtools=[t for t in flash.fusion_tools(item.GetFusionCompByIndex(1)) if flash.fusion_tool_regid(t)==regid]
-                    _require(len(oldtools)==len(newtools),f'layer transform inventory mismatch {n}')
-                    for oldtool,newtool in zip(oldtools,newtools):
-                        for k in keys:_require(flash.read_input(oldtool,k).get('value')==flash.read_input(newtool,k).get('value'),f'layer transform mismatch {n}:{k}')
+                _layer_comp_compare(flash,original,item,row)
                 _require(canary._clip_enabled(item)==canary._clip_enabled(original),'layer clip visibility mismatch')
                 retired.append(original);moves.append({'ordinal':n,'old_track':tracks[n],'new_track':base+rank})
             else:
@@ -507,7 +563,10 @@ def run(resolve,context):
     for op in ops:
         _require(op['ordinal'] in states and all(op[k]==states[op['ordinal']][k] for k in states[op['ordinal']]),'operation does not match bound source state')
     partial=command.get('diagnostic_partial_apply') is True
-    ops,deferred=diagnostic_plan(template,command.get('font_inventory',{}))
+    families={o['resolved_appearance']['font'] for o in template['explicit_operations']+template.get('added_operations',[])
+              if o['resolved_appearance']['bold'] or o['resolved_appearance']['italic']}
+    inventory,inventory_source=_live_font_inventory(resolve,command.get('font_inventory',{}),families)
+    ops,deferred=diagnostic_plan(template,inventory)
     added_ops=[o for o in ops if o['ordinal'] not in states]
     existing_ops=[o for o in ops if o['ordinal'] in states]
     if not partial:_require(not deferred,'unresolved native operations')
@@ -553,6 +612,8 @@ def run(resolve,context):
         'unresolved':deferred,'native_verified':False,
         'diagnostic_partial_apply':partial,'original_requested_operations':len(template['explicit_operations'])+len(template.get('added_operations',[]))}
     ev=result['static_template_application']
+    ev['font_inventory_source']=inventory_source
+    ev['font_inventory']={f:inventory.get(f,{}) for f in sorted(families)}
     if not result.get('ok'):return result
     try:
         project=resolve.GetProjectManager().GetCurrentProject()
@@ -631,6 +692,16 @@ def run(resolve,context):
             t=_one_tool(flash,c,'TextPlus')
             return [flash.read_input(t,k)['value'] for k in ('StyledText','Font','Style','Center','Size','Red1','Green1','Blue1')]
         original={n:signature(old_map[n]) for n in {o['ordinal'] for o in existing_ops}}
+        # Relocate pristine native comps first. Applying geometry/appearance
+        # after import avoids copying newly created Transform/Shadow nodes.
+        final_states=states
+        try:
+            layer,final_states=_apply_layers(project,edited,flash,phase6,f09,canary,template,states,edited_map,ops,(root/command['report_path']).parent/'editor_layer_comps')
+            ev['layer_application']=layer;ev['results']+=layer['added']
+        except Exception as exc:
+            if not partial:raise
+            ev['unresolved'].append({'reason':'native_layer_or_new_caption_failed','error':f'{type(exc).__name__}: {exc}','traceback_tail':traceback.format_exc().splitlines()[-8:]})
+        edited_map=_carrier_map(edited,flash,result,final_states)
         for op in existing_ops:
             ev['active_operation']=op['caption_id']
             try:
@@ -647,14 +718,6 @@ def run(resolve,context):
             ev['results'].append(row)
         ev.pop('active_operation',None)
         _require(phase6.timeline_snapshot(source)==before and all(signature(old_map[n])==v for n,v in original.items()),'automatic baseline mutated')
-        final_states=states
-        if len(ev['results'])==len(existing_ops):
-            try:
-                layer,final_states=_apply_layers(project,edited,flash,phase6,f09,canary,template,states,edited_map,ops,(root/command['report_path']).parent/'editor_layer_comps')
-                ev['layer_application']=layer;ev['results']+=layer['added']
-            except Exception as exc:
-                if not partial:raise
-                ev['unresolved'].append({'reason':'native_layer_or_new_caption_failed','error':f'{type(exc).__name__}: {exc}','traceback_tail':traceback.format_exc().splitlines()[-8:]})
         _carrier_map(edited,flash,result,final_states)
         _require(phase6.timeline_snapshot(source)==before and all(signature(old_map[n])==v for n,v in original.items()),'automatic baseline mutated after layer application')
         result['applied']=len(final_states);result['carrier_clips_inserted']=len(final_states)
