@@ -1,13 +1,55 @@
 # VIDEO CLONER — ЕДИНЕН TODO / CHECKLIST
 
-Актуализирано: 02.12.2026 — след Reel 3 stress test, автоматични MP4 proofs и общата визуална диагностика.
+Актуализирано: 07.12.2026 — §17, real pattern translation и Target-aware Adaptation.
 Ориентировъчна цел за MVP: 06.12.2026 (не абсолютен deadline). Максимално бърз доказан напредък, без компромис с основната Win Condition. Водещ договор: DESIGN_DECISIONS.md.
-ТЕКУЩА ПОЗИЦИЯ: 1.9 Final Static / Cross-Reel Generalization — FIX. Приетите 1.1–1.8 механизми и конкретните 1.9 composition/persistence/continuity поправки се запазват; не са универсален fidelity ACCEPT. Remaining Composition Fallbacks — ACCEPT за baseline. Source Canvas, Automatic Project Setup, Full MP4 Proof и Captions-Only MP4 Proof — live ACCEPT за доказаните случаи. Третият Reel DdcjzkthTA7 разкри системни пропуски в Visual Authority, Typography/Appearance и Relative Composition. Следващ предложен фокус: Visual Authority Recovery, после Typography & Appearance Recovery, после Final Relative Composition. Задължителен regression върху трите Reels при всяка съществена поправка. Automatic Occlusion Classification — DEFER. Не започвай animations без owner Final Static ACCEPT.
-Историята A–D е запазена. Активният MVP checklist е в блока „ПЕТ ОСТАВАЩИ ЗАДАЧИ ДО MVP“.
+ТЕКУЩА ПОЗИЦИЯ: A1 Target-aware Pattern Adaptation — ACTIVE / FIX; V6 testing checkpoint и UI ACCEPT, Static MVP още отворен.
+Историческите блокове са запазени; актуалният task-batched checklist е непосредствено по-долу.
 
 [X] прието / доказано   [~] частично / proof   [ ] предстои   [D] отложено
 
 **СТАТУСИТЕ НЕ СА EXECUTION QUEUE. СЛЕДВАЩАТА ЗАДАЧА Я ИЗБИРА OWNER.**
+
+## АКТУАЛЕН TASK-BATCHED MVP CHECKLIST — 07.12.2026 (водещ над историческите блокове)
+
+A. Static MVP Completion — ACTIVE / FIX
+[X] Native static geometry/appearance, exact-source APPLY, portable SAVE/LOAD — приети механизми.
+[X] Template Editor Final UI/UX — OWNER ACCEPT; Web UI/Content Ecosystem standard (§17.4); polishing DEFER.
+[X] V1–V5 semantic metadata, temporal binding, mixed composition, Persist/Build up — testing proofs.
+[X] V6 relative composition — owner ACCEPT testing checkpoint (ff890d8); не MVP.
+[X] Real Pattern Translation diagnostic — actual template, 30/30, 35/35, 9/38 used, 26/30 matched states; mandatory contact sheets (§17).
+[ ] A1. Target-aware Pattern Adaptation — един разрешен batch: shot-aware positioning/face avoidance, adaptive scale, pattern compatibility/semantic accents, composition stability, background readability, before/after contact sheets. Първи agent-assisted plan proof с досегашното footage, без per-caption manual dependency, без source template mutation. FIX до реално визуално доказателство.
+[ ] A2. Final Static gate — production round-trip, actual usable cross-source adaptation, same candidate three-reference-Reel regression (Tier 3 stress), source/full/captions-only MP4s + exact reports, representative contact sheets, owner ACCEPT. Исторически unresolved metadata да не противоречи на V4 proof; не затваряй доказани материални дефекти чрез броя operations.
+[D] Automatic Occlusion Classification; no automatic mask inference.
+
+B. Animation Intelligence & Editor (след Final Static OWNER ACCEPT)
+[ ] Reuse existing animation detection/matcher and local presets; automatic suggestions/Top 3 uncertain; selective review.
+[ ] Minimal animation preview/selection/correction in existing Template Editor; save recipes; shared preview ACCEPT.
+
+C. Native & Cross-source Animation APPLY
+[ ] Exact-source native editable animation and cross-source timing/composition adaptation; preserve accepted static mechanisms; shared real visual ACCEPT.
+
+D. Complete Editing DNA & Persistence
+[ ] All available analysis layers (captions, animation, cuts, transitions, audio, beatmap, motion/VFX, retiming); full portable SAVE/LOAD including identities, uncertainty, temporal recipes.
+[ ] Correction Intelligence: observed evidence separate from material editor corrections, no telemetry framework; round-trip proof.
+
+E. Integrated Web UI MVP
+[ ] Analyze URL/local video, CPU/GPU, existing pipeline; compact Top 3 + up to 2 contextual real font candidates with source cut-outs.
+[ ] Reuse accepted Template Editor, theme/hotkeys/review UX; minimal brand palette; integrated Analyze→Review→Save→Load→Apply, no technical commands for normal usage; usability gate.
+
+F. Final Video Cloner MVP
+[ ] Two different reference Reels through same production code; third stress/regression probe. Reusable approved template on genuinely new footage/transcript, no prepared diagnostic plan; owner ACCEPT, editable useful result, minimal human correction.
+
+G. Smart Template Compiler & Pre-Application Mode — near-term after gates unless owner authorizes focused proof earlier
+[ ] Multiple templates, compatible pattern selection, observed usage separate from target policy; fixed/controlled shuffle, source identity.
+[ ] Automatic semantic classification/suggestions, context-aware highlights/density, pattern assignment and target shot adaptation; optional ChatGPT agent, actual edited timeline timing.
+[ ] Automatic target preview/mockups and default apply; optional 2–3-click target-only overrides (composition/shot size/anchor/alignment, pattern, supported mask); never rewrite source template, never require manual review of most captions. Manual mask fallback separate from deferred automatic occlusion. Prove unattended/default usefulness before declaring automation complete.
+
+H. Auto Editor / Content Ecosystem
+[ ] Rough cut, real timing mapping, optional Script Writer sync, SFX, transitions, zoom/pan, stability; deterministic native execution from concrete plan. Same repo, Resolve first adapter. Reuse accepted UI language for ecosystem. No broad architecture/refactor or connectors until owner authorizes.
+
+Историческите записи по-долу са запазени като evidence, не execution queue. §17 и §16 имат предимство пред старите deadlines, per-fix full regression и stale scope. Owner controls sequencing; no animations before A2.
+
+---
 
 ## WIN CONDITION
 
