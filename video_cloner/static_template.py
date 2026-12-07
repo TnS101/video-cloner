@@ -8,6 +8,7 @@ import copy
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 
 EFFECTS = {'opacity':1., 'shadow':False, 'shadowColor':'#000000', 'shadowBlur':6., 'shadowX':3., 'shadowY':4., 'outline':False, 'outlineColor':'#000000', 'outlineWidth':3.}
@@ -180,6 +181,8 @@ def promote(dna, model, draft, selection):
                         operations.append(op)
                 occurrence['roles'].append(role_binding)
             if role_defaults is None:role_defaults=defaults
+            evidence=[{'caption_id':t['id'],'visual_identity':t.get('visualIdentity'),'evidence':copy.deepcopy(t['temporalEvidence'])} for r in roles for t in _states(r) if t.get('temporalEvidence')]
+            if evidence:occurrence['temporal_observations']=evidence
             occurrences.append(occurrence)
         recipes.append({'pattern_id':pid,'name':p['name'],'reviewed':bool(p.get('reviewed')),
                         'roles':role_defaults,'occurrence_count':len(occurrences)})
@@ -197,10 +200,85 @@ def promote(dna, model, draft, selection):
         'source_state_count':len(seen),'approval':'editor_draft_decisions_not_final_static_accept',
         'apply_scope':'exact_source_replay_only; reusable role definitions are not automatic new-source bindings'
     }
+    # Explicit timing decisions are occurrence-local. Source bindings and exact
+    # replay operations remain unchanged; a separate resolved plan preserves provenance.
+    attach_temporal_decisions(out['static_smart_template'])
     return out
 
-def load_template(path):
-    doc=load_json(path)
+def attach_temporal_decisions(template):
+    """Store corrected visibility separately from observed source intervals.
+
+    Do not silently run an unmodified exact-source timeline for a timing edit.
+    """
+    decisions={}
+    for p in template['editor_draft']['patterns']:
+        local=p.get('temporalDecisions', {})
+        if not isinstance(local,dict) or set(local)-set(p['sampleIds']):
+            raise ValueError('invalid temporal occurrence inventory')
+        decisions.update({(p['id'],sid):d for sid,d in local.items()})
+    if not decisions:return
+    total=template['source_canvas']['frames']
+    matched=set()
+    for occ in template['source_occurrences']:
+        key=(occ['pattern_id'],occ['occurrence_id'])
+        if key not in decisions:continue
+        matched.add(key); d=decisions[key]
+        if not isinstance(d,dict) or d.get('mode') not in ('observed','replace','persist','build') or set(d)-{'mode','endFrame'}:
+            raise ValueError('invalid temporal decision')
+        rows=sorted((dict(t,role_id=r['role_id']) for r in occ['roles'] for t in r['states']),key=lambda t:(t['start_frame'],t['ordinal']))
+        mode=d['mode']; occ['editor_temporal_decision']=copy.deepcopy(d)
+        if mode=='observed':continue
+        if len(rows)<2:raise ValueError('temporal behavior requires multiple source states')
+        end=d.get('endFrame')
+        if type(end) is not int or not max(t['start_frame'] for t in rows)<end<=total:
+            raise ValueError('invalid temporal visibility end')
+        visible=[t for t in rows if not t['resolved_appearance']['hidden'] and t['resolved_text']]
+        if not visible:raise ValueError('temporal correction has no visible text')
+        if mode in ('replace','build') and len({t['start_frame'] for t in visible})!=len(visible):
+            raise ValueError('simultaneous entries require persist or separate compositions')
+        resolved=[]; accumulated=''; anchor=visible[0]
+        for i,t in enumerate(visible):
+            following=visible[i+1:]
+            if mode=='persist':following=[q for q in following if q['role_id']==t['role_id']]
+            stop=min(end,following[0]['start_frame'] if following else end)
+            if stop<=t['start_frame']:continue
+            row={'caption_id':t['caption_id'],'ordinal':t['ordinal'],'role_id':t['role_id'],
+                 'start_frame':t['start_frame'],'end_frame':stop,'text':t['resolved_text'],
+                 'appearance':copy.deepcopy(t['resolved_appearance'])}
+            if mode=='build':
+                words=lambda x: re.findall(r"[\w]+(?:['’][\w]+)*",x.casefold())
+                a,b=words(accumulated),words(t['resolved_text'])
+                if not a or b[:len(a)]==a:accumulated=t['resolved_text']
+                elif a!=b:accumulated+=' '+t['resolved_text']
+                row.update(text=accumulated,appearance=copy.deepcopy(anchor['resolved_appearance']),style_anchor_caption_id=anchor['caption_id'])
+            resolved.append(row)
+        if not resolved:raise ValueError('empty corrected temporal plan')
+        occ['resolved_temporal_states']=resolved
+        template['unresolved_application'].append({'pattern_id':key[0],'occurrence_id':key[1],
+            'reason':'exact_source_temporal_native_apply_not_yet_supported'})
+    if matched!=set(decisions):raise ValueError('temporal decision does not match source binding')
+
+PORTABLE_SCHEMA = 'vc.portable_static_template.v1'
+
+
+def repromote(doc, model, draft):
+    """Use the existing promotion authority and preserve exact source inventory."""
+    original=doc['static_smart_template']
+    if model['identity']!=original['source_identity']:
+        raise ValueError('editor model does not match promoted source identity')
+    dna={k:v for k,v in doc.items() if k!='static_smart_template'}
+    result=promote(dna,model,draft,original['f09_editor_selections'])
+    fields=('caption_id','ordinal','start_frame','end_frame','source_text',
+            'source_appearance','visual_identity','semantic_ids','source_style_group')
+    def inventory(st):
+        rows=[t for o in st['source_occurrences'] for r in o['roles'] for t in r['states']]
+        return sorted(tuple(t[k] for k in fields) for t in rows)
+    if inventory(result['static_smart_template'])!=inventory(original):
+        raise ValueError('editor model source states differ from reference')
+    return result
+
+
+def _canonical(doc):
     if doc.get('schema')!='video_cloner.editing_dna' or doc.get('schema_version')!=1:
         raise ValueError('not Editing DNA')
     st=doc.get('static_smart_template')
@@ -209,3 +287,17 @@ def load_template(path):
     if st['source_identity']!=st['editor_draft']['identity'] or st['source_identity']['reel']!=doc['video_id']:
         raise ValueError('template source identity mismatch')
     return doc
+
+
+def load_template(path):
+    """A portable offline-editor save resolves to the same canonical v1 DNA.
+
+    Never treat its embedded, pre-edit source template as the current result.
+    No dependency on the original machine, workspace or source media to bind.
+    Native exact-source APPLY still performs its existing live identity checks.
+    """
+    doc=load_json(path)
+    if doc.get('schema')==PORTABLE_SCHEMA:
+        seed=_canonical(doc['source_template'])
+        doc=repromote(seed,doc['source_model'],doc['editor_draft'])
+    return _canonical(doc)

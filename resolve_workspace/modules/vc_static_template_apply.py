@@ -542,6 +542,119 @@ def _apply_layers(project,timeline,flash,phase6,f09,canary,template,states,items
     return {'components':components,'moves':moves,'added':new_results},new_states
 
 
+def _temporal_operations(template,st):
+    """Recompute editor-derived timing; never replace source identity or ledger."""
+    expected=copy.deepcopy(template)
+    marker='exact_source_temporal_native_apply_not_yet_supported'
+    expected['unresolved_application']=[u for u in expected['unresolved_application'] if u.get('reason')!=marker]
+    for occ in expected['source_occurrences']:
+        occ.pop('editor_temporal_decision',None);occ.pop('resolved_temporal_states',None)
+    st.attach_temporal_decisions(expected)
+    _require(expected==template,'saved temporal plan differs from editor decisions; promote current draft again')
+    ops={}; groups={}
+    for occ in template['source_occurrences']:
+        rows=occ.get('resolved_temporal_states',[])
+        if not rows:continue
+        _require(not any(r.get('pending_element',{}).get('timing') and isinstance(r['pending_element']['timing'],dict) and not r['pending_element']['appearance']['hidden'] and r['pending_element']['text'] for r in occ['roles']), 'temporal correction of a timed editor-added element requires a separate resolved occurrence')
+        mode=occ['editor_temporal_decision']['mode']
+        key=(occ['pattern_id'],occ['occurrence_id'])
+        bound={t['ordinal']:t for role in occ['roles'] for t in role['states']}
+        visible={n for n,t in bound.items() if not t['resolved_appearance']['hidden'] and t['resolved_text']}
+        _require({r['ordinal'] for r in rows}==visible,'temporal correction drops or duplicates visible source state')
+        by_id={t['caption_id']:t for t in bound.values()}
+        for r in rows:
+            n=r['ordinal']; original=bound[n]; anchor=by_id[r.get('style_anchor_caption_id',r['caption_id'])]
+            _require(n not in ops and r['caption_id']==original['caption_id'],'temporal carrier identity collision')
+            op=copy.deepcopy(original)
+            op.update(pattern_id=key[0],occurrence_id=key[1],role_id=r['role_id'],
+                      start_frame=r['start_frame'],end_frame=r['end_frame'],
+                      source_text=r['text'],resolved_text=r['text'],resolved_appearance=copy.deepcopy(r['appearance']),
+                      reference_sample_text=anchor['resolved_text'],target_word_ids=[],
+                      temporal_behavior=mode,geometry_mode='source_build' if mode=='build' else 'source_box')
+            op['editor_changes']={k:v for k,v in op['resolved_appearance'].items() if k!='hidden'}
+            op['editor_changes']['text']=op['resolved_text']
+            _require(0<=op['start_frame']<op['end_frame']<=template['source_canvas']['frames'],'temporal operation outside canvas')
+            ops[n]=op;groups[n]=key
+    return ops,groups
+
+
+def _temporal_tracks(states,ops,groups,tracks):
+    """Keep the old cross-pattern stacking, and explicit z inside corrections.
+
+    New carriers live above existing tracks. Refuse an external overlap whose
+    ordering cannot be preserved by this isolated replacement, rather than
+    moving unrelated edited comps or silently changing their layer order.
+    """
+    def overlaps(a,b):return a['start_frame']<b['end_frame'] and b['start_frame']<a['end_frame']
+    for n,r in ops.items():
+        for m,q in states.items():
+            if m in ops or q['resolved_appearance']['hidden'] or not q['resolved_text']:continue
+            if overlaps(r,q):
+                _require(tracks[m]<tracks[n],f'temporal correction {n} crosses existing layer {m}; resolve the overlap in editor')
+    ranks={}
+    # Across separate corrected groups, retain the previous physical layer order.
+    parents={n:set() for n in ops}
+    for n,a in ops.items():
+        for m,b in ops.items():
+            if n>=m or not overlaps(a,b):continue
+            if groups[n]==groups[m]:
+                lo,hi=sorted((n,m),key=lambda k:(ops[k]['resolved_appearance']['z'],int(ops[k]['role_id'].rsplit(':',1)[1]),k))
+            else:lo,hi=sorted((n,m),key=lambda k:(tracks[k],k))
+            parents[hi].add(lo)
+    while len(ranks)<len(ops):
+        ready=[n for n in sorted(ops) if n not in ranks and parents[n]<=ranks.keys()]
+        _require(ready,'conflicting temporal layer order')
+        for n in ready:ranks[n]=1+max((ranks[m] for m in parents[n]),default=0)
+    return ranks
+
+
+def _apply_temporal(resolve,project,timeline,flash,phase6,f09,canary,template,states,items,ops,groups):
+    """Replace only explicit corrected states on the disposable derivative.
+
+    The native carrier append and Text+ construction are already proven by
+    cross-source APPLY. No trim/retime API, no copying old comp render ranges.
+    """
+    cross=_load('vc_exact_temporal_cross',MODULE_DIR/'vc_cross_source_apply.py')
+    # Pass this module's functions via a tiny namespace, avoiding a second
+    # import of the exact-source entry point from the bridge loader.
+    from types import SimpleNamespace
+    native=SimpleNamespace(_require=_require,_rgb=_rgb,_extent=_extent,_apply_one=_apply_one)
+    tracks={n:flash.item_track_index(timeline,item) for n,item in items.items()}
+    ranks=_temporal_tracks(states,ops,groups,tracks)
+    pool=project.GetMediaPool(); base=int(timeline.GetTrackCount('video'))
+    canvas=template['source_canvas'];plan={'target':{'canvas':canvas},'reference':{'canvas':canvas},'operations':list(ops.values())}
+    inventory,inv_source=_live_font_inventory(resolve,{}, {o['resolved_appearance']['font'] for o in ops.values()})
+    for op in ops.values():
+        a=op['resolved_appearance'];face,synthetic=_format_resolution(a,inventory)
+        _require(face is not None and face in inventory.get(a['font'],{}),f'exact temporal font unavailable: {a["font"]} / {a["face"]}')
+        op['native_face']=face
+        if synthetic:op['synthetic_italic']=True
+    neutral=phase6._neutral_flash_carrier(pool,timeline,max(o['end_frame']-o['start_frame'] for o in ops.values()))
+    while int(timeline.GetTrackCount('video'))<base+max(ranks.values()):
+        _require(timeline.AddTrack('video') is True,'temporal caption track creation failed')
+    created=[];rows=[]
+    try:
+        for n in sorted(ops,key=lambda n:(ranks[n],n)):
+            op=ops[n];track=base+ranks[n]
+            spec={'name':f'VC_F09_CAP_{n:03d}','start_frame':int(timeline.GetStartFrame())+op['start_frame'],'duration_frames':op['end_frame']-op['start_frame'],'ordinal':n}
+            batch=flash.append_flash_carriers(pool,timeline,neutral,[spec],track)
+            created.extend(item for _,item in batch.get('assigned',[]))
+            _require(batch.get('ok') is True and len(batch['assigned'])==1,'temporal carrier append failed')
+            item=batch['assigned'][0][1]
+            _require(flash.item_track_index(timeline,item)==track,'temporal physical layer mismatch')
+            row=cross._new_measured_text(item,op,plan,native,flash,f09,canary,geometry_mode=op['geometry_mode'])
+            _require(row['status']=='applied',f'temporal caption {n} unresolved native appearance')
+            row.update(physical_track=track,temporal_behavior=op['temporal_behavior'],original_interval=[states[n]['start_frame'],states[n]['end_frame']],original_source_text=states[n]['source_text'])
+            rows.append(row)
+    except Exception:
+        if created:timeline.DeleteClips(created,False)
+        raise
+    _require(timeline.DeleteClips([items[n] for n in sorted(ops)],False) is True,'temporal original carrier retirement failed')
+    final=dict(states)
+    for n,op in ops.items():final[n]=dict(states[n],start_frame=op['start_frame'],end_frame=op['end_frame'],resolved_text=op['resolved_text'],resolved_appearance=op['resolved_appearance'])
+    return final,rows,{'font_inventory_source':inv_source,'ranks':ranks,'replaced_ordinals':sorted(ops),'results':rows}
+
+
 def run(resolve,context):
     command=context['command']
     root=Path(command['payload']['repository_root']).resolve()
@@ -562,11 +675,19 @@ def run(resolve,context):
     ops=template['explicit_operations']
     for op in ops:
         _require(op['ordinal'] in states and all(op[k]==states[op['ordinal']][k] for k in states[op['ordinal']]),'operation does not match bound source state')
+    temporal,temporal_groups=({}, {})
+    if any(p.get('temporalDecisions') for p in template['editor_draft']['patterns']) or any(o.get('resolved_temporal_states') for o in template['source_occurrences']):
+        temporal,temporal_groups=_temporal_operations(template,st)
     partial=command.get('diagnostic_partial_apply') is True
     families={o['resolved_appearance']['font'] for o in template['explicit_operations']+template.get('added_operations',[])
               if o['resolved_appearance']['bold'] or o['resolved_appearance']['italic']}
     inventory,inventory_source=_live_font_inventory(resolve,command.get('font_inventory',{}),families)
     ops,deferred=diagnostic_plan(template,inventory)
+    if temporal:
+        ops=[o for o in ops if o['ordinal'] not in temporal]
+        # This marker is only consumed after the validated correction is applied.
+        deferred=[u for u in deferred if u.get('reason')!='exact_source_temporal_native_apply_not_yet_supported']
+    expected_results=len(ops)+len(temporal)
     added_ops=[o for o in ops if o['ordinal'] not in states]
     existing_ops=[o for o in ops if o['ordinal'] in states]
     if not partial:_require(not deferred,'unresolved native operations')
@@ -608,7 +729,7 @@ def run(resolve,context):
     result['static_template_application']={
         'template_sha256':command['template_sha256'],'source_identity':template['source_identity'],
         'source_states':len(states),'patterns':len(template['patterns']),
-        'requested_operations':len(ops),'results':[],
+        'requested_operations':expected_results,'results':[],
         'unresolved':deferred,'native_verified':False,
         'diagnostic_partial_apply':partial,'original_requested_operations':len(template['explicit_operations'])+len(template.get('added_operations',[]))}
     ev=result['static_template_application']
@@ -691,7 +812,7 @@ def run(resolve,context):
             c=item.GetFusionCompByIndex(1)
             t=_one_tool(flash,c,'TextPlus')
             return [flash.read_input(t,k)['value'] for k in ('StyledText','Font','Style','Center','Size','Red1','Green1','Blue1')]
-        original={n:signature(old_map[n]) for n in {o['ordinal'] for o in existing_ops}}
+        original={n:signature(old_map[n]) for n in ({o['ordinal'] for o in existing_ops}|set(temporal))}
         # Relocate pristine native comps first. Applying geometry/appearance
         # after import avoids copying newly created Transform/Shadow nodes.
         final_states=states
@@ -717,6 +838,17 @@ def run(resolve,context):
                 continue
             ev['results'].append(row)
         ev.pop('active_operation',None)
+        if temporal:
+            temporal_before=phase6.timeline_snapshot(edited)
+            final_states,rows,details=_apply_temporal(resolve,project,edited,flash,phase6,f09,canary,template,final_states,edited_map,temporal,temporal_groups)
+            temporal_after=phase6.timeline_snapshot(edited)
+            base_count=int(result['phase6']['target']['snapshot']['video_track_count'])
+            def unaffected(snap):
+                names={f'VC_F09_CAP_{n:03d}' for n in temporal}
+                return [i for i in snap['items'] if i['track_type']=='audio' or i['track_index']<=base_count or i['name'] not in names]
+            _require(unaffected(temporal_before)==unaffected(temporal_after) and all(temporal_before[k]==temporal_after[k] for k in ('unique_id','start_frame','end_frame','audio_track_count','settings')),'temporal pass changed unrelated timeline content')
+            details['unrelated_timeline_items_untouched']=True
+            ev['temporal_application']=details;ev['results']+=rows
         _require(phase6.timeline_snapshot(source)==before and all(signature(old_map[n])==v for n,v in original.items()),'automatic baseline mutated')
         _carrier_map(edited,flash,result,final_states)
         _require(phase6.timeline_snapshot(source)==before and all(signature(old_map[n])==v for n,v in original.items()),'automatic baseline mutated after layer application')
@@ -727,10 +859,10 @@ def run(resolve,context):
             for err in row.get('appearance_errors',[]):
                 ev['unresolved'].append({'caption_id':row['caption_id'],'ordinal':row['ordinal'],'reason':'native_effect_not_fully_applied',**err})
         ev['native_verified']=not any(x.get('geometry',{}).get('verification')=='render_pixels_required' for x in ev['results'])
-        ev['input_readback_verified']=len(ev['results'])==len(ops) and all(r.get('status') in ('applied','suppressed') and not r.get('appearance_errors') for r in ev['results'])
+        ev['input_readback_verified']=len(ev['results'])==expected_results and all(r.get('status') in ('applied','suppressed') and not r.get('appearance_errors') for r in ev['results'])
         if not ev['input_readback_verified'] or any(r.get('appearance_writes') or r.get('appearance_errors') for r in ev['results']):ev['native_verified']=False
         ev['geometry_verification']='pending_render_pixel_check' if not ev['native_verified'] else 'not_required'
-        ev['complete']=not ev['unresolved'] and len(ev['results'])==len(ops) and all(x.get('status') in ('applied','suppressed') and not x.get('unresolved') for x in ev['results'])
+        ev['complete']=not ev['unresolved'] and len(ev['results'])==expected_results and all(x.get('status') in ('applied','suppressed') and not x.get('unresolved') for x in ev['results'])
         result['automatic_derivative_timeline']=result['derivative_timeline']
         result['automatic_derivative_unique_id']=result['derivative_unique_id']
         result['derivative_timeline']=name

@@ -3,6 +3,18 @@ from collections import defaultdict
 import re
 
 def couple(items, lifecycle, timeline, frames, fps, close):
+    # Evidence is a separate editor proposal; never rewrite compiled states.
+    visual = defaultdict(list)
+    for comp in lifecycle.get('visual_compositions', []):
+        for token in comp.get('tokens', []):
+            identity = token.get('visual_event_identity')
+            window = token.get('window')
+            if identity and isinstance(window, list) and len(window) == 2:
+                visual[identity].append({'window': window, 'text': token.get('text'),
+                                         'composition': comp.get('composition_id'),
+                                         'relation': comp.get('relation', {}).get('mode'),
+                                         'provenance': token.get('observation_provenance', [])})
+    items = [{**r, 'temporalEvidence': visual.get(r.get('visualIdentity'), [])} for r in items]
     by_identity=defaultdict(list)
     for r in items:
         if r['visualIdentity']: by_identity[r['visualIdentity']].append(r)
