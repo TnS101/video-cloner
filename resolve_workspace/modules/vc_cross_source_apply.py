@@ -52,7 +52,7 @@ def _measure_glyph_pair(text, op, frame, W, H, seed, native, f09, writer):
         return size,tw,th,rw,rh,attempts
 
 
-def _new_measured_text(item, op, plan, native, flash, f09, canary, *, geometry_mode=None):
+def _seed_measured_text(item, op, plan, native, flash, f09, canary):
     """The accepted _new_text seed, with a target-content glyph measurement.
 
     Do not copy the reference word's width onto a differently sized word.
@@ -81,6 +81,15 @@ def _new_measured_text(item, op, plan, native, flash, f09, canary, *, geometry_m
     frame=int((comp.GetAttrs() or {}).get('COMPN_RenderStart',0))+(op['end_frame']-op['start_frame'])//2
     seed,tw,th,rw,rh,measurement_attempts=_measure_glyph_pair(
         text,op,frame,W,H,seed,native,f09,writer)
+    return op,text,seed,tw,th,rw,rh,measurement_attempts
+
+
+def _finish_measured_text(item, prepared, plan, native, flash, f09, canary, *, geometry_mode=None, composition=None):
+    req=native._require; writer=canary._set_static_style
+    canvas=plan['target']['canvas']; W,H=canvas['width'],canvas['height']
+    source=plan['reference']['canvas']; SW,SH=source['width'],source['height']
+    op,text,seed,tw,th,rw,rh,measurement_attempts=prepared
+    a=op['resolved_appearance']
     # The reference aspect is measured against its actual sample glyph ratio.
     # Guard against uncertain OCR or source-region boxes implying extreme stretch.
     if geometry_mode in ('source_box','source_build'):
@@ -96,6 +105,13 @@ def _new_measured_text(item, op, plan, native, flash, f09, canary, *, geometry_m
             wanted_w*= (tw/th)/(rw/rh)
             fit=min(1.,2*min(a['x'],1-a['x'])*W*.97/wanted_w)
         req(fit>0 and wanted_w>0 and wanted_h>0,'invalid source temporal geometry')
+    elif composition is not None:
+        req(geometry_mode is None,'composition fit is cross-source only')
+        raw_stretch=(a['w']*SW/(a['h']*SH))/(rw/rh)
+        stretch=min(2.,max(.5,raw_stretch))
+        wanted_w,wanted_h=composition['width_px'],composition['height_px']
+        fit=composition['uniform_fit']
+        a['x'],a['y']=composition['center_normalized']
     else:
         req(geometry_mode is None,'unknown caption geometry mode')
         raw_stretch=(a['w']*SW/(a['h']*SH))/(rw/rh)
@@ -116,6 +132,7 @@ def _new_measured_text(item, op, plan, native, flash, f09, canary, *, geometry_m
         req(fit>=.35,'target phrase cannot fit the observed composition readably')
     a['w']=wanted_w*fit/W; a['h']=wanted_h*fit/H
     op['editor_changes'].update(w=a['w'],h=a['h'])
+    if composition is not None:op['editor_changes'].update(x=a['x'],y=a['y'])
     factor=math.sqrt((a['w']*W/tw)*(a['h']*H/th))
     writer(text,{'Size':seed*factor})
     result=native._apply_one(item,op,canvas,flash,f09,writer,canary)
@@ -124,7 +141,189 @@ def _new_measured_text(item, op, plan, native, flash, f09, canary, *, geometry_m
                           'measurement_attempts':measurement_attempts,
                           'uniform_fit':fit,'resolved_appearance':a,
                           'reference_pattern_id':op['pattern_id'],'target_word_ids':op['target_word_ids']}
+    if composition is not None:result['target_fit']['composition']=composition
     return result
+
+
+def _new_measured_text(item, op, plan, native, flash, f09, canary, *, geometry_mode=None):
+    # Exact-source V4 and independent cross-source captions retain their
+    # original geometry policy. Only co-visible / growing groups use reflow.
+    prepared=_seed_measured_text(item,op,plan,native,flash,f09,canary)
+    return _finish_measured_text(item,prepared,plan,native,flash,f09,canary,geometry_mode=geometry_mode)
+
+
+def _overlap_time(a,b):
+    return a['start_frame']<b['end_frame'] and b['start_frame']<a['end_frame']
+
+
+def _needs_group_layout(ops):
+    return (any(_overlap_time(a,b) for i,a in enumerate(ops) for b in ops[i+1:])
+            or any(len(o.get('visible_target_word_ids',[]))>len(o['target_word_ids']) for o in ops))
+
+
+def _outer_extent(w,h,angle):
+    c=abs(math.cos(math.radians(angle))); s=abs(math.sin(math.radians(angle)))
+    return w*c+h*s,h*c+w*s
+
+
+def _group_layout(ops, metrics, source, target):
+    """Retarget one composition using measured native glyphs, in pixel space.
+
+    Keep its reference anchor, relative alignment and physical gaps rather than
+    copying independent normalized centers onto a differently shaped canvas.
+    Reflow only evidence-backed, temporally co-visible separated roles. A slot
+    reserves space for its longest visible state, and all states share one fit.
+    No subject tracking, automatic occlusion, or creative repositioning.
+    """
+    W,H=target['width'],target['height']; SW,SH=source['width'],source['height']
+    scale=H/SH
+    rows={}; slots={}
+    for op in ops:
+        n=op['ordinal']; a=op['resolved_appearance']; tw,th,rw,rh=metrics[n]
+        if not all(math.isfinite(v) and v>0 for v in (tw,th,rw,rh,a['w'],a['h'])):
+            raise ValueError(f'invalid composition glyph metrics: {n}')
+        stretch=min(2.,max(.5,(a['w']*SW/(a['h']*SH))/(rw/rh)))
+        h=a['h']*H; w=h*(tw/th)*stretch
+        ref=_outer_extent(a['w']*SW*scale,a['h']*H,a['angle'])
+        outer=_outer_extent(w,h,a['angle'])
+        r={'op':op,'role':op['role_id'],'reference_center':[a['x']*SW*scale,a['y']*H],
+           'reference_extent':ref,'extent':outer,'glyph':[w,h]}
+        rows[n]=r;slots.setdefault(r['role'],[]).append(r)
+    def bounds(entries,center,extent,axis):
+        return (min(r[center][axis]-r[extent][axis]/2 for r in entries),
+                max(r[center][axis]+r[extent][axis]/2 for r in entries))
+    all_rows=list(rows.values())
+    ref_bounds=[bounds(all_rows,'reference_center','reference_extent',axis) for axis in (0,1)]
+    anchor=[sum(ref_bounds[0])/2/(SW*scale)*W,sum(ref_bounds[1])/2]
+    # Within each visual slot, retain the observed stable center/leading/trailing
+    # edge if the source states align. Otherwise keep their individual offsets.
+    # A two-pixel source rounding allowance (or 0.5% of the source short edge)
+    # is only for identifying alignment, not an acceptance threshold.
+    tolerance=max(2.,.005*min(SW,SH))*scale
+    origins={}; slot_ref={}; alignment={}
+    for rid, states in slots.items():
+        origins[rid]=[];slot_ref[rid]=[];alignment[rid]=[]
+        for axis in (0,1):
+            lo,hi=bounds(states,'reference_center','reference_extent',axis)
+            origin=(lo+hi)/2;slot_ref[rid].append(origin);origins[rid].append(origin)
+            # Center preferred on ties: don't guess a left/right anchor from
+            # a single state or from equally sized samples.
+            candidates=[]
+            for k in (0.,-.5,.5):
+                values=[r['reference_center'][axis]+k*r['reference_extent'][axis] for r in states]
+                candidates.append((max(values)-min(values),k,sum(values)/len(values)))
+            spread,k,common=min(candidates,key=lambda v:v[0])
+            use_common=len(states)>1 and spread<=tolerance
+            alignment[rid].append(('center' if k==0 else 'leading' if k<0 else 'trailing') if use_common else 'observed')
+            for r in states:
+                c=r['reference_center'][axis]
+                if use_common:c=common-k*r['extent'][axis]
+                r.setdefault('offset',[]).append(c-origin)
+    edges=[{},{}]; relations=[]
+    for i,a in enumerate(all_rows):
+        for b in all_rows[i+1:]:
+            if not _overlap_time(a['op'],b['op']):continue
+            if a['role']==b['role']:
+                raise ValueError('simultaneous states of one visual slot are unsupported')
+            gaps=[abs(a['reference_center'][axis]-b['reference_center'][axis])-(a['reference_extent'][axis]+b['reference_extent'][axis])/2 for axis in (0,1)]
+            # The physical source boxes, including rotation, must provide a
+            # separating direction. No inference of intended overlapping art.
+            axis=max(range(2),key=lambda j:gaps[j])
+            if gaps[axis]<-1e-6:
+                raise ValueError(f"ambiguous reference overlap: {a['op']['ordinal']}/{b['op']['ordinal']}")
+            first,second=sorted((a,b),key=lambda r:r['reference_center'][axis])
+            key=first['role'],second['role']
+            gap=max(0.,gaps[axis])
+            distance=first['offset'][axis]-second['offset'][axis]+(first['extent'][axis]+second['extent'][axis])/2+gap
+            edges[axis][key]=max(edges[axis].get(key,-math.inf),distance)
+            relations.append((axis,first,second,gap))
+    # For A / B / C on one row, A-C's observed gap includes the old width
+    # of B. Preserving that gap as well as both adjacent gaps would leave
+    # unnecessary space when B becomes shorter. Keep direct non-overlap,
+    # but preserve the actual gap only for adjacent edges of the ordering.
+    def intermediate_path(axis,first,second):
+        pending=[b for a,b in edges[axis] if a==first and b!=second]
+        seen=set()
+        while pending:
+            rid=pending.pop()
+            if rid==second:return True
+            if rid in seen:continue
+            seen.add(rid);pending.extend(b for a,b in edges[axis] if a==rid)
+        return False
+    gaps=[{},{}]; checks=[]
+    for axis,first,second,gap in relations:
+        key=first['role'],second['role']
+        required=0. if intermediate_path(axis,*key) else gap
+        distance=first['offset'][axis]-second['offset'][axis]+(first['extent'][axis]+second['extent'][axis])/2+required
+        gaps[axis][key]=max(gaps[axis].get(key,-math.inf),distance)
+        checks.append((axis,first,second,gap,required))
+    edges=gaps
+    # A small directed set of measured separation constraints is sufficient
+    # for the supported horizontal/vertical/diagonal compositions. Preserve
+    # each connected row/column's center while reflowing its edges.
+    for axis,constraints in enumerate(edges):
+        remaining={v for edge in constraints for v in edge}
+        while remaining:
+            comp={min(remaining)}
+            while True:
+                connected=comp|{v for edge in constraints if comp.intersection(edge) for v in edge}
+                if connected==comp:break
+                comp=connected
+            remaining-=comp
+            positions={}
+            while len(positions)<len(comp):
+                ready=[rid for rid in sorted(comp) if rid not in positions and all(a in positions for a,b in constraints if b==rid)]
+                if not ready:raise ValueError('conflicting reference role separation')
+                for rid in ready:
+                    parents=[positions[a]+d for (a,b),d in constraints.items() if b==rid]
+                    positions[rid]=max(parents) if parents else slot_ref[rid][axis]
+            source_rows=[r for rid in comp for r in slots[rid]]
+            ref_lo,ref_hi=bounds(source_rows,'reference_center','reference_extent',axis)
+            lo=min(positions[r['role']]+r['offset'][axis]-r['extent'][axis]/2 for r in source_rows)
+            hi=max(positions[r['role']]+r['offset'][axis]+r['extent'][axis]/2 for r in source_rows)
+            shift=(ref_lo+ref_hi-lo-hi)/2
+            for rid in comp:origins[rid][axis]=positions[rid]+shift
+    for r in all_rows:r['center']=[origins[r['role']][axis]+r['offset'][axis] for axis in (0,1)]
+    target_bounds=[bounds(all_rows,'center','extent',axis) for axis in (0,1)]
+    center=[sum(b)/2 for b in target_bounds]
+    size=[hi-lo for lo,hi in target_bounds]
+    # On a reflowed axis preserve the composition envelope anchor; on an
+    # unconstrained axis retain the main reference glyph's alignment. A
+    # centered headline should not drift sideways just because a smaller
+    # off-center detail becomes shorter. For a growing slot, preserve the
+    # observed leading/trailing edge when that is the stable alignment.
+    primary=max(all_rows,key=lambda r:r['reference_extent'][0]*r['reference_extent'][1])
+    anchor_kind=[]
+    for axis in (0,1):
+        if edges[axis]:
+            anchor_kind.append('composition_envelope')
+            continue
+        align=alignment[primary['role']][axis]
+        k={'leading':-.5,'trailing':.5}.get(align,0.)
+        original=primary['reference_center'][axis]+k*primary['reference_extent'][axis]
+        anchor[axis]=original*W/(SW*scale) if axis==0 else original
+        center[axis]=primary['center'][axis]+k*primary['extent'][axis]
+        anchor_kind.append('primary_'+(align if align in ('leading','trailing') else 'center'))
+    # Common scale for the entire composition (and every progressive state).
+    # Translate only as much as necessary to stay within the existing margin.
+    fit=min(1.,W*.97/size[0],H*.97/size[1])
+    if not math.isfinite(fit) or fit<.35:raise ValueError('target composition cannot fit readably')
+    placed=[min(dim*.985-(hi-c)*fit,max(dim*.015-(lo-c)*fit,a))
+            for dim,(lo,hi),c,a in zip((W,H),target_bounds,center,anchor)]
+    for r in all_rows:r['final_center']=[placed[axis]+(r['center'][axis]-center[axis])*fit for axis in (0,1)]
+    evidence=[]
+    for axis,a,b,gap,required in checks:
+        actual=b['final_center'][axis]-a['final_center'][axis]-(a['extent'][axis]+b['extent'][axis])*fit/2
+        if actual+1e-6<required*fit:raise ValueError('composition separation constraint not satisfied')
+        evidence.append({'ordinals':[a['op']['ordinal'],b['op']['ordinal']],'axis':'x' if axis==0 else 'y',
+                         'reference_gap_target_px':gap,'required_gap_px':required*fit,'resolved_gap_px':actual})
+    result={n:{'center_normalized':[r['final_center'][0]/W,r['final_center'][1]/H],
+               'width_px':r['glyph'][0],'height_px':r['glyph'][1],'uniform_fit':fit,
+               'slot_alignment':alignment[r['role']]}
+            for n,r in rows.items()}
+    report={'group_id':ops[0]['target_group_id'],'ordinals':list(rows),'reference_anchor_normalized':[anchor[0]/W,anchor[1]/H],
+            'resolved_anchor_normalized':[placed[0]/W,placed[1]/H],'anchor_kind':anchor_kind,'uniform_fit':fit,'separation':evidence,'layout':result}
+    return result,report
 
 
 def run(resolve,context):
@@ -207,13 +406,34 @@ def run(resolve,context):
         items=native._carrier_map(timeline,flash,result,states)
         result['carrier_clips_inserted']=len(items)
         result['failed_stage']='native_caption_apply'
-        for n,op in sorted(states.items()):
+        def activate(op):
+            n=op['ordinal']
             req(flash.item_track_index(timeline,items[n])==base+op['rank'],'target physical layer mismatch')
             result['active_caption']={'ordinal':n,'text':op['resolved_text'],'font':op['resolved_appearance']['font'],
                                       'face':op['native_face'],'start_frame':op['start_frame'],'end_frame':op['end_frame']}
-            row=_new_measured_text(items[n],op,plan,native,flash,f09,canary)
+        def finish(row,n):
             result['native_results'].append(row)
             req(row['status']=='applied',f'target caption {n} has unresolved native appearance')
+        result['composition_layouts']=[]
+        for group in plan['assignments']:
+            ops=[states[n] for n in group['ordinals']]
+            if not _needs_group_layout(ops):
+                for op in ops:
+                    activate(op);n=op['ordinal']
+                    finish(_new_measured_text(items[n],op,plan,native,flash,f09,canary),n)
+                continue
+            # Measure every state of this composition before choosing placement.
+            # A single state never scales itself to fit a neighbor independently.
+            prepared={}
+            for op in ops:
+                activate(op);n=op['ordinal']
+                prepared[n]=_seed_measured_text(items[n],op,plan,native,flash,f09,canary)
+            metrics={n:v[3:7] for n,v in prepared.items()}
+            layout,report=_group_layout(ops,metrics,plan['reference']['canvas'],canvas)
+            result['composition_layouts'].append(report)
+            for op in ops:
+                activate(op);n=op['ordinal']
+                finish(_finish_measured_text(items[n],prepared[n],plan,native,flash,f09,canary,composition=layout[n]),n)
         result.pop('active_caption',None)
         native._carrier_map(timeline,flash,result,states)
         before=validation['snapshot']; after=phase6.timeline_snapshot(timeline)
