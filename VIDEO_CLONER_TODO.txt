@@ -2,7 +2,7 @@
 
 Актуализирано: 07.12.2026 — §17, real pattern translation и Target-aware Adaptation.
 Ориентировъчна цел за MVP: 06.12.2026 (не абсолютен deadline). Максимално бърз доказан напредък, без компромис с основната Win Condition. Водещ договор: DESIGN_DECISIONS.md.
-ТЕКУЩА ПОЗИЦИЯ: A1 Target-aware Pattern Adaptation — ACTIVE / FIX; V6 testing checkpoint и UI ACCEPT, Static MVP още отворен.
+ТЕКУЩА ПОЗИЦИЯ: A1b Deterministic Target Compiler skeleton — ACTIVE / FIX; V6 testing checkpoint и UI ACCEPT, Static MVP още отворен.
 Историческите блокове са запазени; актуалният task-batched checklist е непосредствено по-долу.
 
 [X] прието / доказано   [~] частично / proof   [ ] предстои   [D] отложено
@@ -17,7 +17,9 @@ A. Static MVP Completion — ACTIVE / FIX
 [X] V1–V5 semantic metadata, temporal binding, mixed composition, Persist/Build up — testing proofs.
 [X] V6 relative composition — owner ACCEPT testing checkpoint (ff890d8); не MVP.
 [X] Real Pattern Translation diagnostic — actual template, 30/30, 35/35, 9/38 used, 26/30 matched states; mandatory contact sheets (§17).
-[ ] A1. Target-aware Pattern Adaptation — един разрешен batch: shot-aware positioning/face avoidance, adaptive scale, pattern compatibility/semantic accents, composition stability, background readability, before/after contact sheets. Първи agent-assisted plan proof с досегашното footage, без per-caption manual dependency, без source template mutation. FIX до реално визуално доказателство.
+[~] A1. Target-aware Pattern Adaptation — един разрешен batch: shot-aware positioning/face avoidance, adaptive scale, pattern compatibility/semantic accents, composition stability, background readability, before/after contact sheets. Първи agent-assisted plan proof с досегашното footage, без per-caption manual dependency, без source template mutation. FIX до реално визуално доказателство.
+[X] A1a. V7 agent-assisted integration proof — 32/32 native, 35/35 words, 31/32 matched states; not autonomous.
+[ ] A1b. Deterministic Target Compiler skeleton — local shot/face evidence, safe zone/contrast scoring, compatibility, semantic heuristic, plan generation without ChatGPT, optional simple one-line consistency group position/typographic scale locks; independent custom compositions unchanged. Same footage proof + contact sheets; unattended novel footage at generalization gate. §17.5. ACTIVE.
 [ ] A2. Final Static gate — production round-trip, actual usable cross-source adaptation, same candidate three-reference-Reel regression (Tier 3 stress), source/full/captions-only MP4s + exact reports, representative contact sheets, owner ACCEPT. Исторически unresolved metadata да не противоречи на V4 proof; не затваряй доказани материални дефекти чрез броя operations.
 [D] Automatic Occlusion Classification; no automatic mask inference.
 
