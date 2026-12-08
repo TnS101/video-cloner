@@ -90,9 +90,11 @@ def prepare(root, folder, args, config, run_id):
     require(abs(args.start*fps-round(args.start*fps))<1e-6 and abs(args.end*fps-round(args.end*fps))<1e-6,'proof interval must align with target timeline frames')
     total=round((args.end-args.start)*fps)
     canvas={'width':W,'height':H,'fps':fps,'frames':total}
-    plan=bind(doc,transcript,target_sha256=sha(raw),template_sha256=sha(template_path),transcript_sha256=sha(transcript_path),target_canvas=canvas,start_seconds=args.start,end_seconds=args.end,background=args.background,intent=load_json(intent_path) if intent_path else None,intent_sha256=sha(intent_path) if intent_path else None)
-    plan_path=folder/'Target_Application_Plan.json'; write_json(plan_path,plan)
-    print(f'Bound {len(plan["target_words"])} words to {len(plan["operations"])} captions across {len(plan["assignments"])} groups.',flush=True)
+    plan_path=folder/'Target_Application_Plan.json'
+    if not getattr(args,'target_adapt',False):
+        plan=bind(doc,transcript,target_sha256=sha(raw),template_sha256=sha(template_path),transcript_sha256=sha(transcript_path),target_canvas=canvas,start_seconds=args.start,end_seconds=args.end,background=args.background,intent=load_json(intent_path) if intent_path else None,intent_sha256=sha(intent_path) if intent_path else None)
+        write_json(plan_path,plan)
+        print(f'Bound {len(plan["target_words"])} words to {len(plan["operations"])} captions across {len(plan["assignments"])} groups.',flush=True)
     proof_source=folder/'Target_Proof_Source.mp4'; video=folder/'Target_Video.mp4'; audio=folder/'Target_Audio.wav'
     # Exact selected interval; do not mutate the source or rerun Whisper on an
     # already fingerprinted transcript. Same CFR conversion as current compiler.
@@ -102,6 +104,16 @@ def prepare(root, folder, args, config, run_id):
     for media in (proof_source,video):
         v=probe_video(probe,media)
         require((v['width'],v['height'])==(W,H) and v['avg_frame_rate']==f'{fps}/1' and int(v['nb_frames'])==total,f'proof media format mismatch {v}')
+    adaptation_path=None
+    if getattr(args,'target_adapt',False):
+        from video_cloner.target_compiler import make_adaptation
+        if args.intent:raise ValueError('explicit semantic intent and local target adaptation are separate modes')
+        preferences=load_json(args.consistency_groups) if args.consistency_groups else None
+        policy=make_adaptation(doc,transcript,proof_source,target_sha256=sha(raw),template_sha256=sha(template_path),transcript_sha256=sha(transcript_path),target_canvas=canvas,start_seconds=args.start,end_seconds=args.end,lock_mode=args.consistency,consistency_groups=preferences)
+        adaptation_path=folder/'Target_Adaptation.json';write_json(adaptation_path,policy)
+        plan=bind(doc,transcript,target_sha256=sha(raw),template_sha256=sha(template_path),transcript_sha256=sha(transcript_path),target_canvas=canvas,start_seconds=args.start,end_seconds=args.end,background=args.background,adaptation=policy)
+        write_json(plan_path,plan)
+        print(f'Local adaptation: {len(policy["shots"])} shots, {len(plan["operations"])} captions, {len(plan["consistency_groups"])} locked visual groups.',flush=True)
     name='VC_CROSS_SOURCE_'+run_id[-12:]
     timeline=name+'_STATIC'; fcpxml=folder/'Target_Timeline.fcpxml'
     # Reuse the current compiler for V1/A1; no dummy source captions or F09
@@ -109,6 +121,7 @@ def prepare(root, folder, args, config, run_id):
     xml=build_full_timeline_fcpxml(cues=[],video_clips=[{'name':'VC Target Footage','timeline_start_frame':0,'timeline_end_frame':total,'timeline_duration_frames':total,'source_start_frame':0}],style={},cue_styles=None,fps=fps,width=W,height=H,timeline_name=timeline,title_prefix='VC Target',fcpxml_version='1.10',effect_uid='.../Titles.localized/Bumper:Opener.localized/Basic Title.localized/Basic Title.moti',title_lane=1,position_mode='center',position_x=.5,position_y=.5,video_path=str(video),audio_path=str(audio),include_audio=True,transition_mode='none')
     fcpxml.write_text(xml,encoding='utf-8')
     files={label:{'path':path.relative_to(root).as_posix(),'sha256':sha(path)} for label,path in [('template',template_path),('raw',raw),('transcript',transcript_path),('plan',plan_path),('proof_source',proof_source),('video',video),('audio',audio),('fcpxml',fcpxml)]}
+    if adaptation_path:files['adaptation']={'path':adaptation_path.relative_to(root).as_posix(),'sha256':sha(adaptation_path)}
     if intent_path: files['intent']={'path':intent_path.relative_to(root).as_posix(),'sha256':sha(intent_path)}
     # Exporters consume the established combined job's field names; this is
     # merely their target context, not a Phase6/F09 reconstruction command.
@@ -130,7 +143,11 @@ def main():
     parser.add_argument('--template',type=Path,help='Explicit saved Smart Template; portable or canonical v1')
     parser.add_argument('--intent',type=Path,help='Exact transcript-bound semantic intent JSON')
     parser.add_argument('--offline-only',action='store_true',help='Compile actual inputs; do not queue or open Resolve')
+    parser.add_argument('--target-adapt',action='store_true',help='Generate target-aware Editing Plan locally from actual target footage')
+    parser.add_argument('--consistency',choices=('simple','off'),default='simple')
+    parser.add_argument('--consistency-groups',type=Path,help='Optional JSON list of explicitly selected visual group ids and pattern_ids')
     args=parser.parse_args()
+    require(not args.consistency_groups or args.target_adapt,'consistency groups require local target adaptation')
     require(not args.editor_model or args.semantic_draft,'editor model requires a draft')
     root=Path(__file__).resolve().parent
     require(Path.cwd().resolve()==root,'run from repository root')

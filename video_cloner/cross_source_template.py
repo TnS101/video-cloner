@@ -58,7 +58,7 @@ def with_semantic_categories(doc, draft):
         st=result['static_smart_template']
         # Recompute metadata rather than retaining stale decisions from an earlier save.
         for occ in st['source_occurrences']:
-            occ.pop('editor_temporal_decision',None);occ.pop('resolved_temporal_states',None)
+            occ.pop('editor_temporal_decision',None);occ.pop('resolved_temporal_states',None);occ.pop('portable_timing',None)
         st['unresolved_application']=[u for u in st['unresolved_application'] if u.get('reason')!='exact_source_temporal_native_apply_not_yet_supported']
         attach_temporal_decisions(st)
     return result
@@ -137,7 +137,12 @@ def _multi_state_rows(role, bound):
         # observed per-state appearance while excluding occurrence-only edits.
         appearance={**t['source_appearance'],**{k:v for k,v in role.get('editor_shared_overrides',{}).items() if k in t['source_appearance']}}
         if appearance['hidden']:return None
+        if 'fontSize' in t['resolved_appearance']:
+            appearance=copy.deepcopy(t['resolved_appearance'])
+        else:
+            appearance.update({k:t['resolved_appearance'][k] for k in ('blurPx','facingX','facingY') if k in t['resolved_appearance']})
         recipe={**role,'appearance':appearance,'sample_text_only':sample}
+        if 'fontSize' in appearance:recipe['reference_glyph_text']=t['resolved_text']
         rows.append(dict(role=recipe,state=t,ids=[int(v.split('_')[-1]) for v in new_ids],
                          count=len(new_ids),allocation_sample=new_sample,role_sequence=True,
                          cumulative=grows))
@@ -162,12 +167,30 @@ def _patterns(template, target_canvas, background):
             if occurrence['pattern_id'] != p['pattern_id']:
                 continue
             rows = []
+            if occurrence.get('editor_timing_review_pending'):
+                reason='editor_timing_review_pending';continue
+            portable=occurrence.get('portable_timing')
+            if portable is not None and portable.get('status')!='word_event_relative':
+                reason='custom_timing_'+portable.get('reason','unsupported');continue
+            expected_roles=set(roles)
             if set(roles) != {r['role_id'] for r in occurrence['roles']}:
                 reason = 'incomplete_role_inventory'; continue
             for bound in occurrence['roles']:
                 role = roles[bound['role_id']]
                 a = role['appearance']
                 sample = role.get('sample_text_only', '')
+                if portable is not None:
+                    if bound['states'] and all(t['resolved_appearance']['hidden'] or not t['resolved_text'] for t in bound['states']):
+                        expected_roles.discard(bound['role_id']);continue
+                    if not bound['states']:
+                        if bound.get('pending_element',{}).get('appearance',{}).get('hidden'):
+                            expected_roles.discard(bound['role_id']);continue
+                        linked=next((op for op in template.get('added_operations',[]) if (op['pattern_id'],op['occurrence_id'],op['role_id'])==(p['pattern_id'],occurrence['occurrence_id'],bound['role_id']) and op.get('source_binding_caption_id')),None)
+                        if linked is None:
+                            reason='editor_added_role_needs_semantic_binding';break
+                        role={**role,'origin':'source_proposal','appearance':linked['resolved_appearance'],'sample_text_only':linked['reference_source_text'],'reference_glyph_text':linked['resolved_text']}
+                        a=role['appearance'];sample=role['sample_text_only']
+                        bound={**bound,'states':[{**linked,'relative_start_frame':linked['start_frame']-occurrence['reference_frame'],'relative_end_frame':linked['end_frame']-occurrence['reference_frame']}]}
                 if role['origin'] != 'source_proposal' or a['hidden'] or not bound['states']:
                     reason = 'hidden_added_or_multi_state_role'; break
                 if len(bound['states'])>1:
@@ -178,6 +201,12 @@ def _patterns(template, target_canvas, background):
                         reason='dark_fill_on_dark_target';break
                     rows.extend(expanded);continue
                 state = bound['states'][0]
+                if 'fontSize' in state['resolved_appearance']:
+                    role={**role,'appearance':copy.deepcopy(state['resolved_appearance']),'reference_glyph_text':state['resolved_text']}
+                    a=role['appearance']
+                elif any(k in state['resolved_appearance'] for k in ('blurPx','facingX','facingY')):
+                    a={**a,**{k:state['resolved_appearance'][k] for k in ('blurPx','facingX','facingY') if k in state['resolved_appearance']}}
+                    role={**role,'appearance':a}
                 ids = state.get('semantic_ids', [])
                 if not ids or not all(re.fullmatch(r'sub_\d+', s) for s in ids):
                     reason = 'unresolved_semantic_order'; break
@@ -187,7 +216,10 @@ def _patterns(template, target_canvas, background):
                 if background == 'dark' and _luma(a['color']) < .42 and not a.get('outline'):
                     reason = 'dark_fill_on_dark_target'; break
                 rows.append(dict(role=role, state=state, ids=[int(s.split('_')[-1]) for s in ids], count=count))
-            if {r['role']['role_id'] for r in rows}!=set(roles): continue
+            if {r['role']['role_id'] for r in rows}!=expected_roles: continue
+            portable=occurrence.get('portable_timing')
+            if portable is not None and portable.get('status')!='word_event_relative':
+                reason='custom_timing_'+portable.get('reason','unsupported');continue
             rows.sort(key=lambda r:min(r['ids']))
             ids = [i for r in rows for i in r['ids']]
             if ids != list(range(min(ids), min(ids)+len(ids))):
@@ -200,7 +232,7 @@ def _patterns(template, target_canvas, background):
             # Explicit Persist authorizes simultaneous roles, not source onset
             # order as the new speech order. Consecutive semantic IDs above
             # are still mandatory; each role gets its own target word timing.
-            if behavior!='persist' and any(a>b+1 for a,b in zip(starts, starts[1:])):
+            if portable is None and behavior!='persist' and any(a>b+1 for a,b in zip(starts, starts[1:])):
                 reason = 'ambiguous_visual_order'; continue
             holds = []
             for i, a in enumerate(rows):
@@ -220,10 +252,16 @@ def _patterns(template, target_canvas, background):
                         fraction=1. if behavior=='persist' else min(1., (sa['relative_end_frame']-sb['relative_start_frame'])/max(1,sb['relative_end_frame']-sb['relative_start_frame']))
                         holds.append((i,j,fraction))
                 if holds is None:break
-            if holds is None:continue
+            if holds is None and portable is None:continue
+            if portable is not None:holds=[]
             candidate=dict(pattern_id=p['pattern_id'],occurrence_id=occurrence['occurrence_id'],roles=rows,holds=holds,word_count=len(ids),frequency=p['occurrence_count'])
             if behavior in ('replace','persist','build'):
                 candidate['temporal_behavior']=behavior
+            if portable is not None:
+                if portable['word_count']!=len(ids) or set(portable['states'])!={r['state']['caption_id'] for r in rows}:
+                    reason='custom_timing_inventory_mismatch';continue
+                candidate['portable_timing']=portable
+                candidate['temporal_behavior']='custom'
             eligible.append(candidate)
         if eligible:
             # Canonical representative in stored order; frequencies are not quotas.
@@ -235,7 +273,73 @@ def _patterns(template, target_canvas, background):
     return candidates,deferred
 
 
-def bind(doc, transcript, *, target_sha256, template_sha256, transcript_sha256, target_canvas, start_seconds, end_seconds, background='unknown', intent=None, intent_sha256=None):
+def adaptation_regions(policy, start, end):
+    shots=[s for s in policy['shots'] if s['start_frame']<end and start<s['end_frame']]
+    if not shots:raise ValueError('target adaptation has no shot coverage')
+    boxes=[s['safe_box'] for s in shots]
+    box=[max(b[0] for b in boxes),max(b[1] for b in boxes),min(b[2] for b in boxes),min(b[3] for b in boxes)]
+    if box[0]>=box[2] or box[1]>=box[3]:raise ValueError('no common safe zone across target cut')
+    return box,shots
+
+
+def _linear_luma(color):
+    vals=[int(color[i:i+2],16)/255 for i in (1,3,5)]
+    vals=[v/12.92 if v<=.04045 else ((v+.055)/1.055)**2.4 for v in vals]
+    return sum(a*b for a,b in zip(vals,(.2126,.7152,.0722)))
+
+
+def validate_adaptation(policy, target_sha256, template_sha256, transcript_sha256, canvas, start, end, words):
+    if policy.get('schema')!='video_cloner.target_adaptation.v1' or policy.get('origin') not in ('agent_assisted','deterministic_local'):raise ValueError('unsupported target adaptation plan')
+    for key,value in [('target_sha256',target_sha256),('template_sha256',template_sha256),('transcript_sha256',transcript_sha256),('canvas',canvas),('source_interval_seconds',[start,end])]:
+        if policy.get(key)!=value:raise ValueError('target adaptation identity mismatch: '+key)
+    accents=policy['accent_word_indices']
+    if len(set(accents))!=len(accents) or not set(accents)<={w['word_index'] for w in words}:raise ValueError('invalid target emphasis inventory')
+    cursor=0
+    for shot in policy['shots']:
+        a,b=shot['start_frame'],shot['end_frame']; box=shot['safe_box']
+        if type(a)!=int or type(b)!=int or a!=cursor or not a<b<=canvas['frames']:raise ValueError('invalid shot partition')
+        if len(box)!=4 or not all(math.isfinite(x) and .015<=x<=.985 for x in box) or not box[0]<box[2] or not box[1]<box[3]:raise ValueError('invalid target safe zone')
+        if not 0<=shot['background_luma_p80']<=1:raise ValueError('invalid background evidence')
+        if policy['origin']=='deterministic_local' and not 0<=shot['background_luma_p20']<=shot['background_luma_p80']:raise ValueError('invalid local contrast evidence')
+        cursor=b
+    if cursor!=canvas['frames']:raise ValueError('incomplete shot partition')
+    if not .025<=policy['preferred_primary_height']<=.075:raise ValueError('invalid target glyph height preference')
+
+
+def _adaptation_cost(candidate, group, policy, source, target):
+    # Agent intent identifies meaningful words; recipes supply visual salience.
+    # This is a soft matching cost, not a semantic classifier.
+    if not policy:return 0.
+    try:box,shots=adaptation_regions(policy,group[0]['start_frame'],group[-1]['end_frame'])
+    except ValueError:return None
+    if len(shots)>1 and len(group)>1:return None
+    cost=.25; offset=0; accent=set(policy['accent_word_indices'])
+    for r in candidate['roles']:
+        a=r['role']['appearance']; chunk=group[offset:offset+r['count']];offset+=r['count']
+        rgb=[int(a['color'][i:i+2],16)/255 for i in (1,3,5)]
+        sample=r['role']['sample_text_only']; emph=(max(rgb)-min(rgb)>.22 or a['h']>=.045 or (len(sample)>1 and sample.isupper()))
+        wanted=any(w['word_index'] in accent for w in chunk)
+        cost+=3.0*bool(emph and not wanted)+1.6*bool(wanted and not emph)
+        # Prefer observed colors readable on the sampled safe zone. A dark
+        # fill is not made white; select a compatible existing recipe instead.
+        fg=_linear_luma(a['color']); bg=max(s['background_luma_p80'] for s in shots)
+        contrast=(max(fg,bg)+.05)/(min(fg,bg)+.05)
+        if policy.get('origin')=='deterministic_local':
+            lo=min(s['background_luma_p20'] for s in shots)
+            contrast=max((fg+.05)/(bg+.05),(lo+.05)/(fg+.05))
+        if contrast<3 and not a.get('outline'):return None
+        if contrast<4.5:cost+=.7
+        if wanted and fg<.5:cost+=.6
+    # Conservative geometry screening of actual co-visible roles. Native
+    # measured glyph fit remains the authority, not the length approximation.
+    if candidate['holds']:
+        apps=[r['role']['appearance'] for r in candidate['roles']]
+        height=max(a['y']+a['h']/2 for a in apps)-min(a['y']-a['h']/2 for a in apps)
+        if height*.65>box[3]-box[1]:return None
+    return cost
+
+
+def bind(doc, transcript, *, target_sha256, template_sha256, transcript_sha256, target_canvas, start_seconds, end_seconds, background='unknown', intent=None, intent_sha256=None, adaptation=None):
     """Bind one exact target interval. Retain the full transcript as provenance.
 
     Time is half-open and rebased to target frame zero. No retiming of speech.
@@ -265,6 +369,7 @@ def bind(doc, transcript, *, target_sha256, template_sha256, transcript_sha256, 
             w['end_frame']=min(w['end_frame'],words[i+1]['start_frame'])
         if not 0<=w['start_frame']<w['end_frame']<=total:
             raise ValueError('unrepresentable overlapping words at chosen target timebase')
+    if adaptation is not None:validate_adaptation(adaptation,target_sha256,template_sha256,transcript_sha256,target_canvas,start_seconds,end_seconds,words)
     candidates,deferred=_patterns(template,target_canvas,background)
     if (intent is None) != (intent_sha256 is None):
         raise ValueError('semantic intent and fingerprint required together')
@@ -344,6 +449,19 @@ def bind(doc, transcript, *, target_sha256, template_sha256, transcript_sha256, 
                 row['end']=min(row['end'],next_state['start'])
                 if next_state['r'].get('cumulative'):row['end']=next_state['start']
             if row['end']<=row['start']:return None
+        if candidate.get('portable_timing'):
+            # Map relative source event relationships to the actual bound word intervals.
+            # No source absolute frame offsets travel into target execution.
+            def mapped(anchor):
+                def event(spec):return group[spec[0]][spec[1]+'_frame']
+                a,b=event(anchor['left']),event(anchor['right'])
+                return round(a+(b-a)*anchor['fraction'])
+            for row in result:
+                recipe=candidate['portable_timing']['states'][row['r']['state']['caption_id']]
+                row['start']=mapped(recipe['start']);row['end']=mapped(recipe['end'])
+                if not group[0]['start_frame']<=row['start']<row['end']<=group[-1]['end_frame']:return None
+            for i,a in enumerate(result):
+                if any(a['r']['role']['role_id']==b['r']['role']['role_id'] and a['end']>b['start'] for b in result[i+1:]):return None
         if any(not 0<row['end']-row['start']<=240 for row in result):return None
         # Conservative width estimate ONLY to select viable patterns. Resolve
         # measures the actual glyphs later; this does not set native geometry.
@@ -369,9 +487,11 @@ def bind(doc, transcript, *, target_sha256, template_sha256, transcript_sha256, 
             if not valid_group(group):continue
             fallback=semantic_fit(candidate,group)
             if fallback is None:continue
+            adapt_cost=_adaptation_cost(candidate,group,adaptation,template['source_canvas'],target_canvas)
+            if adapt_cost is None:continue
             allocated=allocate(candidate,group)
             if allocated is None:continue
-            cost,rows=allocated; tail=solve(end)
+            cost,rows=allocated; cost+=adapt_cost; tail=solve(end)
             if tail is None:continue
             value=((fallback+tail[0][0],cost+tail[0][1]),[(candidate,rows)]+tail[1])
             if best is None or value[0][0]<best[0][0] or (value[0][0]==best[0][0] and value[0][1]<best[0][1]-1e-9):best=value
@@ -383,7 +503,7 @@ def bind(doc, transcript, *, target_sha256, template_sha256, transcript_sha256, 
         ids=[]
         for row in rows:
             r=row['r']['role']; n=len(ops)+1; a=copy.deepcopy(r['appearance']); a['hidden']=False
-            op=dict(ordinal=n,caption_id=f'target_caption_{n:04d}',pattern_id=candidate['pattern_id'],reference_occurrence_id=candidate['occurrence_id'],role_id=r['role_id'],target_group_id=f'target_group_{group_index:04d}',source_text=row['text'],resolved_text=row['text'],start_frame=row['start'],end_frame=row['end'],resolved_appearance=a,editor_changes={k:v for k,v in a.items() if k!='hidden'},target_word_ids=[w['word_id'] for w in row['chunk']],reference_sample_text=r['sample_text_only'])
+            op=dict(ordinal=n,caption_id=f'target_caption_{n:04d}',pattern_id=candidate['pattern_id'],reference_occurrence_id=candidate['occurrence_id'],role_id=r['role_id'],target_group_id=f'target_group_{group_index:04d}',source_text=row['text'],resolved_text=row['text'],start_frame=row['start'],end_frame=row['end'],resolved_appearance=a,editor_changes={k:v for k,v in a.items() if k!='hidden'},target_word_ids=[w['word_id'] for w in row['chunk']],reference_sample_text=r.get('reference_glyph_text',r['sample_text_only']))
             if candidate.get('temporal_behavior'):
                 op['temporal_behavior']=candidate['temporal_behavior']
             if 'visible_word_ids' in row:op['visible_target_word_ids']=row['visible_word_ids']
@@ -411,4 +531,10 @@ def bind(doc, transcript, *, target_sha256, template_sha256, transcript_sha256, 
             'intent_origin':intent.get('origin','unspecified'),
         }
         plan['binding_policy']='explicit target semantic intent + editor pattern categories; category match before lexical fit; marked common/unassigned fallback; mixed-category compositions deferred'
+    if adaptation is not None:
+        plan['target_adaptation']=copy.deepcopy(adaptation)
+        if adaptation.get('origin')=='deterministic_local':
+            from video_cloner.target_compiler import simple_consistency
+            plan['consistency_groups']=simple_consistency(plan,adaptation)
+        plan['binding_policy']+='; target-aware shot/contrast/emphasis preference'
     return plan

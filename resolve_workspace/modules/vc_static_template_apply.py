@@ -292,6 +292,70 @@ def _appearance_effects(comp,text,merge,writer,flash,frame,W,H,a,changes,geometr
     return rows,errors
 
 
+def _facing_corners(a,W,H):
+    """Project a plane about the intended glyph center, not the image center.
+
+    Same camera-distance policy as the editor preview. Input/output coordinates
+    of the corner pin are full-frame normalized positions, Fusion Y points up.
+    No claim of an inferred source 3D camera.
+    """
+    ax,ay=(math.radians(float(a.get(k,0))) for k in ('facingX','facingY'))
+    cx,cy=a['x']*W,a['y']*H;D=1.5*max(W,H)
+    def project(u,v):
+        x,y=u*W-cx,v*H-cy
+        z=math.sin(ax)*y-math.cos(ax)*math.sin(ay)*x
+        den=1+z/D
+        _require(den>.1,'facing projection crosses camera plane')
+        xx=cx+math.cos(ay)*x/den
+        yy=cy+(math.sin(ax)*math.sin(ay)*x+math.cos(ax)*y)/den
+        return [xx/W,1-yy/H]
+    return {k:project(u,v) for k,u,v in (('TopLeft',0,0),('TopRight',1,0),('BottomLeft',0,1),('BottomRight',1,1))}
+
+
+def _surface_node(comp,merge,writer,flash,frame,regid,values):
+    """Only a disposable derivative is modified; do not silently substitute.
+
+    Tool IDs / inputs must exist in the installed Fusion build. Read back the
+    connection and inputs before declaring application. On failure restore the
+    original foreground and report the unsupported effect.
+    """
+    source=_upstream(flash,merge,'Foreground');node=None
+    _require(flash.fusion_tool_regid(source) in ('TextPlus','Transform','Shadow','CornerPositioner','Blur'), 'unexpected surface foreground')
+    try:
+        flash.safe_call(comp,'SetActiveTool',None,default=None)
+        node=flash.safe_call(comp,'AddTool',regid,-32768,-32768,default=None)
+        _require(node is not None and flash.fusion_tool_regid(node)==regid,regid+' unavailable')
+        missing=[k for k in values if not flash.read_input(node,k,frame).get('ok')]
+        _require(not missing,f'{regid} inputs unavailable: {missing}')
+        _require(flash.connect_tool(source,node,'Input').get('ok') is True,regid+' input connection failed')
+        _require(_tool_name(_upstream(flash,node,'Input'))==_tool_name(source),regid+' input readback mismatch')
+        rows=writer(node,values)['rows']
+        for k,v in values.items():
+            actual=flash.read_input(node,k,frame)
+            _require(actual.get('ok') and _layer_value_equal(actual.get('value'),v),f'{regid}.{k} readback mismatch: {actual}')
+        _require(flash.connect_tool(node,merge,'Foreground').get('ok') is True,regid+' output connection failed')
+        _require(_tool_name(_upstream(flash,merge,'Foreground'))==_tool_name(node),regid+' output readback mismatch')
+        return {'tool':regid,'name':_tool_name(node),'values':values,'writes':rows,'connection_verified':True,'visual_verification':'required'}
+    except Exception:
+        restored=flash.connect_tool(source,merge,'Foreground').get('ok') is True and _tool_name(_upstream(flash,merge,'Foreground'))==_tool_name(source)
+        if node is not None:flash.safe_call(node,'Delete',default=None)
+        _require(restored,regid+' foreground rollback failed')
+        raise
+
+
+def _surface_effects(comp,merge,writer,flash,frame,W,H,a,changes):
+    rows=[];errors=[]
+    if 'blurPx' in changes and a.get('blurPx',0)>0:
+        try:
+            # Native Gaussian kernel size is not asserted equal to browser sigma.
+            rows.append(_surface_node(comp,merge,writer,flash,frame,'Blur',{'LockXY':1.,'XBlurSize':float(a['blurPx'])}))
+        except Exception as exc:errors.append({'effect':'blur','error':f'{type(exc).__name__}: {exc}'})
+    if {'facingX','facingY'} & changes.keys() and any(a.get(k,0) for k in ('facingX','facingY')):
+        try:rows.append(_surface_node(comp,merge,writer,flash,frame,'CornerPositioner',_facing_corners(a,W,H)))
+        except Exception as exc:errors.append({'effect':'facing','error':f'{type(exc).__name__}: {exc}'})
+    return rows,errors
+
+
 def _center(bounds,W,H):
     l,b,r,t=bounds
     return [(l+r)/(2*W),(b+t)/(2*H)]
@@ -336,6 +400,20 @@ def _geometry(flash,f09,writer,comp,text,merge,frame,W,H,appearance):
         evidence['transform_dod_unavailable']=f'{type(exc).__name__}: {exc}'
     return evidence
 
+def _set_tracking(text,a,frame,flash,writer):
+    # Text+ exposes CharacterSpacing in the local F09 candidate evidence.
+    # Browser preview is an estimate; require actual native input readback.
+    if 'tracking' not in a:return []
+    value=float(a['tracking'])
+    _require(.5<=value<=2 and flash.read_input(text,'CharacterSpacing',frame).get('ok'),
+             'native CharacterSpacing unavailable or outside supported range')
+    rows=writer(text,{'CharacterSpacing':value})['rows']
+    read=flash.read_input(text,'CharacterSpacing',frame)
+    _require(read.get('ok') and _value_equal(read.get('value'),value,eps=1e-5),
+             f'native CharacterSpacing readback mismatch: {read!r}')
+    return rows
+
+
 def _apply_one(item,op,canvas,flash,f09,writer,canary):
     ordinal=op['ordinal']
     _require(int(item.GetFusionCompCount() or 0)==1,f'caption {ordinal}: comp identity')
@@ -372,6 +450,9 @@ def _apply_one(item,op,canvas,flash,f09,writer,canary):
     for k,v in (('Font',a['font']),('Style',face)):
         read=flash.read_input(text,k,frame)
         _require(read['ok'] and str(read['value'])==v,f'caption {ordinal}: native {k} mismatch {read!r}')
+    if 'tracking' in changes:
+        result['native_writes']+=_set_tracking(text,a,frame,flash,writer)
+        result['tracking_verification']='native input readback; rendered spacing requires visual proof'
     if op.get('synthetic_italic'):
         # Text+ character shear is a native editable synthetic oblique, not a
         # substitute font. Measure the slanted glyphs in the existing fitter.
@@ -379,7 +460,7 @@ def _apply_one(item,op,canvas,flash,f09,writer,canary):
                  f'caption {ordinal}: native CharacterShearX unavailable')
         result['native_writes']+=writer(text,{'CharacterShearX':0.25})['rows']
         result['synthetic_italic']={'input':'CharacterShearX','value':0.25,'visual_verification':'required'}
-    if {'x','y','w','h','angle','text','font','face','bold','italic'} & changes.keys():
+    if {'x','y','w','h','angle','text','font','face','bold','italic','fontSize','fontStretch','fontStretchY','tracking'} & changes.keys():
         # Changed effects must not affect the glyph geometry measurement.
         for n,fields in ((2,{'outline','outlineColor','outlineWidth'}),(3,{'shadow','shadowColor','shadowBlur','shadowX','shadowY'})):
             if fields & changes.keys():writer(text,{f'Enabled{n}':0.})
@@ -402,6 +483,10 @@ def _apply_one(item,op,canvas,flash,f09,writer,canary):
         else:
             result['deterministic_signature_restored']=False
         result['appearance_verification']='native input readback with invariant signature guard; final visual effect size and softness still require render review'
+    if any(a.get(k,0) for k in ('blurPx','facingX','facingY')) and {'blurPx','facingX','facingY'} & changes.keys():
+        result['surface_writes'],errors=_surface_effects(comp,merge,writer,flash,frame,W,H,a,changes)
+        result.setdefault('appearance_errors',[]).extend(errors)
+        result['surface_verification']='native input readback; actual projection and blur render require visual proof'
     result['status']='applied_with_unresolved_appearance' if result.get('appearance_errors') else 'applied'
     return result
 
@@ -467,6 +552,7 @@ def _new_text(item,op,canvas,flash,f09,writer,canary):
     writer(merge,{'Blend':1.,'Size':1.})
     # A centered measured seed keeps independent axes inside the accepted transform range.
     frame=int((comp.GetAttrs() or {}).get('COMPN_RenderStart',0))+(op['end_frame']-op['start_frame'])//2
+    _set_tracking(text,a,frame,flash,writer)
     bw,bh=_extent(f09._native_text_rect(text,frame,W,H))
     factor=math.sqrt((a['w']*W/bw)*(a['h']*H/bh))
     writer(text,{'Size':.04*factor})
@@ -548,17 +634,17 @@ def _temporal_operations(template,st):
     marker='exact_source_temporal_native_apply_not_yet_supported'
     expected['unresolved_application']=[u for u in expected['unresolved_application'] if u.get('reason')!=marker]
     for occ in expected['source_occurrences']:
-        occ.pop('editor_temporal_decision',None);occ.pop('resolved_temporal_states',None)
+        occ.pop('editor_temporal_decision',None);occ.pop('resolved_temporal_states',None);occ.pop('portable_timing',None)
     st.attach_temporal_decisions(expected)
     _require(expected==template,'saved temporal plan differs from editor decisions; promote current draft again')
     ops={}; groups={}
     for occ in template['source_occurrences']:
         rows=occ.get('resolved_temporal_states',[])
         if not rows:continue
-        _require(not any(r.get('pending_element',{}).get('timing') and isinstance(r['pending_element']['timing'],dict) and not r['pending_element']['appearance']['hidden'] and r['pending_element']['text'] for r in occ['roles']), 'temporal correction of a timed editor-added element requires a separate resolved occurrence')
         mode=occ['editor_temporal_decision']['mode']
         key=(occ['pattern_id'],occ['occurrence_id'])
         bound={t['ordinal']:t for role in occ['roles'] for t in role['states']}
+        bound.update({t['ordinal']:t for t in template.get('added_operations',[]) if (t['pattern_id'],t['occurrence_id'])==key})
         visible={n for n,t in bound.items() if not t['resolved_appearance']['hidden'] and t['resolved_text']}
         _require({r['ordinal'] for r in rows}==visible,'temporal correction drops or duplicates visible source state')
         by_id={t['caption_id']:t for t in bound.values()}
@@ -590,7 +676,7 @@ def _temporal_tracks(states,ops,groups,tracks):
         for m,q in states.items():
             if m in ops or q['resolved_appearance']['hidden'] or not q['resolved_text']:continue
             if overlaps(r,q):
-                _require(tracks[m]<tracks[n],f'temporal correction {n} crosses existing layer {m}; resolve the overlap in editor')
+                _require(n in tracks and tracks[m]<tracks[n],f'temporal correction {n} crosses existing layer {m}; resolve the overlap in editor')
     ranks={}
     # Across separate corrected groups, retain the previous physical layer order.
     parents={n:set() for n in ops}
@@ -599,7 +685,9 @@ def _temporal_tracks(states,ops,groups,tracks):
             if n>=m or not overlaps(a,b):continue
             if groups[n]==groups[m]:
                 lo,hi=sorted((n,m),key=lambda k:(ops[k]['resolved_appearance']['z'],int(ops[k]['role_id'].rsplit(':',1)[1]),k))
-            else:lo,hi=sorted((n,m),key=lambda k:(tracks[k],k))
+            else:
+                _require(n in tracks and m in tracks,'added temporal text overlaps unrelated pattern')
+                lo,hi=sorted((n,m),key=lambda k:(tracks[k],k))
             parents[hi].add(lo)
     while len(ranks)<len(ops):
         ready=[n for n in sorted(ops) if n not in ranks and parents[n]<=ranks.keys()]
@@ -644,14 +732,15 @@ def _apply_temporal(resolve,project,timeline,flash,phase6,f09,canary,template,st
             _require(flash.item_track_index(timeline,item)==track,'temporal physical layer mismatch')
             row=cross._new_measured_text(item,op,plan,native,flash,f09,canary,geometry_mode=op['geometry_mode'])
             _require(row['status']=='applied',f'temporal caption {n} unresolved native appearance')
-            row.update(physical_track=track,temporal_behavior=op['temporal_behavior'],original_interval=[states[n]['start_frame'],states[n]['end_frame']],original_source_text=states[n]['source_text'])
+            row.update(physical_track=track,temporal_behavior=op['temporal_behavior'],original_interval=[states[n]['start_frame'],states[n]['end_frame']] if n in states else None,original_source_text=states[n]['source_text'] if n in states else None)
             rows.append(row)
     except Exception:
         if created:timeline.DeleteClips(created,False)
         raise
-    _require(timeline.DeleteClips([items[n] for n in sorted(ops)],False) is True,'temporal original carrier retirement failed')
+    retire=[items[n] for n in sorted(ops) if n in items]
+    if retire:_require(timeline.DeleteClips(retire,False) is True,'temporal original carrier retirement failed')
     final=dict(states)
-    for n,op in ops.items():final[n]=dict(states[n],start_frame=op['start_frame'],end_frame=op['end_frame'],resolved_text=op['resolved_text'],resolved_appearance=op['resolved_appearance'])
+    for n,op in ops.items():final[n]=dict(states.get(n,op),start_frame=op['start_frame'],end_frame=op['end_frame'],resolved_text=op['resolved_text'],resolved_appearance=op['resolved_appearance'])
     return final,rows,{'font_inventory_source':inv_source,'ranks':ranks,'replaced_ordinals':sorted(ops),'results':rows}
 
 
@@ -812,7 +901,7 @@ def run(resolve,context):
             c=item.GetFusionCompByIndex(1)
             t=_one_tool(flash,c,'TextPlus')
             return [flash.read_input(t,k)['value'] for k in ('StyledText','Font','Style','Center','Size','Red1','Green1','Blue1')]
-        original={n:signature(old_map[n]) for n in ({o['ordinal'] for o in existing_ops}|set(temporal))}
+        original={n:signature(old_map[n]) for n in ({o['ordinal'] for o in existing_ops}|(set(temporal)&states.keys()))}
         # Relocate pristine native comps first. Applying geometry/appearance
         # after import avoids copying newly created Transform/Shadow nodes.
         final_states=states
@@ -860,7 +949,7 @@ def run(resolve,context):
                 ev['unresolved'].append({'caption_id':row['caption_id'],'ordinal':row['ordinal'],'reason':'native_effect_not_fully_applied',**err})
         ev['native_verified']=not any(x.get('geometry',{}).get('verification')=='render_pixels_required' for x in ev['results'])
         ev['input_readback_verified']=len(ev['results'])==expected_results and all(r.get('status') in ('applied','suppressed') and not r.get('appearance_errors') for r in ev['results'])
-        if not ev['input_readback_verified'] or any(r.get('appearance_writes') or r.get('appearance_errors') for r in ev['results']):ev['native_verified']=False
+        if not ev['input_readback_verified'] or any(r.get('appearance_writes') or r.get('appearance_errors') or r.get('surface_writes') for r in ev['results']):ev['native_verified']=False
         ev['geometry_verification']='pending_render_pixel_check' if not ev['native_verified'] else 'not_required'
         ev['complete']=not ev['unresolved'] and len(ev['results'])==expected_results and all(x.get('status') in ('applied','suppressed') and not x.get('unresolved') for x in ev['results'])
         result['automatic_derivative_timeline']=result['derivative_timeline']

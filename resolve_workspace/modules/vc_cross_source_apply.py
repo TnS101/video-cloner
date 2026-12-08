@@ -79,9 +79,20 @@ def _seed_measured_text(item, op, plan, native, flash, f09, canary):
     if op.get('synthetic_italic'):
         writer(text,{'CharacterShearX':.25})
     frame=int((comp.GetAttrs() or {}).get('COMPN_RenderStart',0))+(op['end_frame']-op['start_frame'])//2
+    native._set_tracking(text,a,frame,flash,writer)
     seed,tw,th,rw,rh,measurement_attempts=_measure_glyph_pair(
         text,op,frame,W,H,seed,native,f09,writer)
     return op,text,seed,tw,th,rw,rh,measurement_attempts
+
+
+def _reference_stretch(a,raw):
+    # Legacy measured source recipes retain the old OCR uncertainty clamp.
+    # Explicit V9.1 axis transforms are intentional and must not be flattened.
+    if 'fontStretchY' in a:
+        if not math.isfinite(raw) or not .04<=raw<=25:
+            raise ValueError('explicit glyph axis transform outside native fit range')
+        return raw
+    return min(2.,max(.5,raw))
 
 
 def _finish_measured_text(item, prepared, plan, native, flash, f09, canary, *, geometry_mode=None, composition=None):
@@ -103,20 +114,22 @@ def _finish_measured_text(item, prepared, plan, native, flash, f09, canary, *, g
         fit=1.
         if geometry_mode=='source_build':
             wanted_w*= (tw/th)/(rw/rh)
+            if 'fontSize' in a:
+                wanted_h*=th/rh; wanted_w*=th/rh
             fit=min(1.,2*min(a['x'],1-a['x'])*W*.97/wanted_w)
         req(fit>0 and wanted_w>0 and wanted_h>0,'invalid source temporal geometry')
     elif composition is not None:
         req(geometry_mode is None,'composition fit is cross-source only')
         raw_stretch=(a['w']*SW/(a['h']*SH))/(rw/rh)
-        stretch=min(2.,max(.5,raw_stretch))
+        stretch=composition.get('horizontal_stretch',_reference_stretch(a,raw_stretch))
         wanted_w,wanted_h=composition['width_px'],composition['height_px']
         fit=composition['uniform_fit']
         a['x'],a['y']=composition['center_normalized']
     else:
         req(geometry_mode is None,'unknown caption geometry mode')
         raw_stretch=(a['w']*SW/(a['h']*SH))/(rw/rh)
-        stretch=min(2.,max(.5,raw_stretch))
-        wanted_h=a['h']*H; wanted_w=wanted_h*(tw/th)*stretch
+        stretch=_reference_stretch(a,raw_stretch)
+        wanted_h=a['h']*H*(th/rh if 'fontSize' in a else 1.); wanted_w=wanted_h*(tw/th)*stretch
         limit_w=2*min(a['x']-.015,.985-a['x'])*W
         limit_h=2*min(a['y']-.015,.985-a['y'])*H
         for other in plan['operations']:
@@ -135,6 +148,10 @@ def _finish_measured_text(item, prepared, plan, native, flash, f09, canary, *, g
     if composition is not None:op['editor_changes'].update(x=a['x'],y=a['y'])
     factor=math.sqrt((a['w']*W/tw)*(a['h']*H/th))
     writer(text,{'Size':seed*factor})
+    # Blur expressed in reference source pixels; transfer relative to frame height.
+    if a.get('blurPx',0)>0 and H!=SH:
+        a['blurPx']=float(a['blurPx'])*H/SH
+        op['editor_changes']['blurPx']=a['blurPx']
     result=native._apply_one(item,op,canvas,flash,f09,writer,canary)
     result['target_fit']={'reference_sample_native_px':[rw,rh],'target_glyph_native_px':[tw,th],
                           'reference_stretch':raw_stretch,'applied_stretch':stretch,
@@ -182,8 +199,8 @@ def _group_layout(ops, metrics, source, target):
         n=op['ordinal']; a=op['resolved_appearance']; tw,th,rw,rh=metrics[n]
         if not all(math.isfinite(v) and v>0 for v in (tw,th,rw,rh,a['w'],a['h'])):
             raise ValueError(f'invalid composition glyph metrics: {n}')
-        stretch=min(2.,max(.5,(a['w']*SW/(a['h']*SH))/(rw/rh)))
-        h=a['h']*H; w=h*(tw/th)*stretch
+        stretch=_reference_stretch(a,(a['w']*SW/(a['h']*SH))/(rw/rh))
+        h=a['h']*H*(th/rh if 'fontSize' in a else 1.); w=h*(tw/th)*stretch
         ref=_outer_extent(a['w']*SW*scale,a['h']*H,a['angle'])
         outer=_outer_extent(w,h,a['angle'])
         r={'op':op,'role':op['role_id'],'reference_center':[a['x']*SW*scale,a['y']*H],
@@ -326,6 +343,97 @@ def _group_layout(ops, metrics, source, target):
     return result,report
 
 
+def _target_placement(ops, metrics, plan):
+    """Apply one target-only safe zone and uniform composition transform.
+
+    The native glyph measurements and V6 layout still determine role geometry.
+    No per-word hardcoded offsets, font substitution, or masks.
+    """
+    from video_cloner.cross_source_template import adaptation_regions
+    policy=plan['target_adaptation']; source=plan['reference']['canvas'];target=plan['target']['canvas']
+    W,H=target['width'],target['height'];SW,SH=source['width'],source['height']
+    box,shots=adaptation_regions(policy,min(o['start_frame'] for o in ops),max(o['end_frame'] for o in ops))
+    x0,y0,x1,y1=box; anchor=[(x0+x1)/2,(y0+y1)/2]
+    if _needs_group_layout(ops):
+        layout,report=_group_layout(ops,metrics,source,target)
+    else:
+        layout={};report={'group_id':ops[0]['target_group_id'],'ordinals':[o['ordinal'] for o in ops],'separation':[],'anchor_kind':['target_center','target_center']}
+        # Sequential captions share one target anchor, not arbitrary source
+        # absolute positions. Relative glyph heights still retain the recipe.
+        for o in ops:
+            n=o['ordinal'];a=o['resolved_appearance'];tw,th,rw,rh=metrics[n]
+            stretch=_reference_stretch(a,(a['w']*SW/(a['h']*SH))/(rw/rh))
+            h=a['h']*H*(th/rh if 'fontSize' in a else 1.);w=h*tw/th*stretch
+            layout[n]={'center_normalized':[.5,.5],'width_px':w,'height_px':h,'uniform_fit':1.,'slot_alignment':['center','center']}
+    extents=[]
+    for o in ops:
+        r=layout[o['ordinal']]; x,y=r['center_normalized']; w,h=_outer_extent(r['width_px']*r['uniform_fit'],r['height_px']*r['uniform_fit'],o['resolved_appearance']['angle'])
+        extents.append((x*W-w/2,y*H-h/2,x*W+w/2,y*H+h/2))
+    bounds=[min(v[0] for v in extents),min(v[1] for v in extents),max(v[2] for v in extents),max(v[3] for v in extents)]
+    cx=(bounds[0]+bounds[2])/2;cy=(bounds[1]+bounds[3])/2
+    primary=max(r['height_px']*r['uniform_fit'] for r in layout.values())
+    # One common scale across the plan preserves accent size hierarchy.
+    # Use the median source height of non-highlight roles, not per-group
+    # normalization (which would make the strongest and weakest styles equal).
+    import statistics
+    accents=set(policy['accent_word_indices'])
+    word_indices={w['word_id']:w['word_index'] for w in plan['target_words']}
+    common=[o['resolved_appearance']['h'] for o in plan['operations'] if not any(word_indices[w] in accents for w in o['target_word_ids'])]
+    base_height=statistics.median(common or [o['resolved_appearance']['h'] for o in plan['operations']])
+    desired=min(1.65,max(.8,policy['preferred_primary_height']/base_height),.075*H/primary)
+    # Padding leaves room for source-supported effects, not a claim of exact
+    # effect bounds. Every visible role/state fits the same measured envelope.
+    factor=min(desired,(x1-x0)*W*.90/(bounds[2]-bounds[0]),(y1-y0)*H*.90/(bounds[3]-bounds[1]))
+    if not math.isfinite(factor) or factor<.5:raise ValueError('target composition cannot fit safe zone readably')
+    for r in layout.values():
+        x,y=r['center_normalized'];r['center_normalized']=[anchor[0]+(x*W-cx)*factor/W,anchor[1]+(y*H-cy)*factor/H];r['uniform_fit']*=factor
+    for gap in report['separation']:
+        for k in ('required_gap_px','resolved_gap_px'):gap[k]*=factor
+    report.update(layout=layout,resolved_anchor_normalized=anchor,target_safe_box=box,target_shot_ranges=[[s['start_frame'],s['end_frame']] for s in shots],target_uniform_scale=factor,primary_height_px=primary*factor,origin=policy['origin'])
+    return layout,report
+
+
+def _locked_layout(group, states, prepared, plan):
+    """One effective native typographic scale per selected visual group.
+
+    Use seed DoD offsets from the native text layout origin, not equal ink
+    heights. Fit the longest member once; do not resize each word separately.
+    Keep the common position wherever a shared safe box exists.
+    """
+    import statistics
+    from video_cloner.cross_source_template import adaptation_regions
+    policy=plan['target_adaptation'];W,H=(plan['target']['canvas'][k] for k in ('width','height'));SW,SH=(plan['reference']['canvas'][k] for k in ('width','height'))
+    ops=[states[n] for n in group['ordinals']];data={};sizes=[];stretches=[]
+    for o in ops:
+        n=o['ordinal'];a=o['resolved_appearance'];_,_,seed,tw,th,rw,rh,attempts=prepared[n]
+        l,b,r,t=attempts[-1]['target_bounds_lbrt']
+        sizes.append(a['h']*H*seed/rh)
+        stretches.append(_reference_stretch(a,(a['w']*SW/(a['h']*SH))/(rw/rh)))
+        box,shots=adaptation_regions(policy,o['start_frame'],o['end_frame'])
+        data[n]=(seed,tw,th,((l+r)/2-W/2),(-((b+t)/2-H/2)),box,shots)
+    nominal=statistics.median(sizes);stretch=statistics.median(stretches)
+    accent=set(policy['accent_word_indices']);wi={w['word_id']:w['word_index'] for w in plan['target_words']}
+    common=[o['resolved_appearance']['h'] for o in plan['operations'] if not any(wi[w] in accent for w in o['target_word_ids'])]
+    desired=min(1.65,max(.8,policy['preferred_primary_height']/statistics.median(common or [o['resolved_appearance']['h'] for o in ops])))
+    boxes=[d[5] for d in data.values()]; shared=[max(b[0] for b in boxes),max(b[1] for b in boxes),min(b[2] for b in boxes),min(b[3] for b in boxes)]
+    if shared[0]>=shared[2] or shared[1]>=shared[3]:shared=None
+    rows={};fit=desired
+    for n,(seed,tw,th,dx,dy,box,shots) in data.items():
+        place=shared or box;anchor=[(place[0]+place[2])/2,(place[1]+place[3])/2]
+        w=tw/seed*nominal*stretch;h=th/seed*nominal;ox=dx/seed*nominal*stretch;oy=dy/seed*nominal
+        # All members use the same fit, including the longest text, all shots.
+        ex=w/2+abs(ox);ey=h/2+abs(oy)
+        fit=min(fit,(place[2]-place[0])*W*.45/max(ex,1e-9),(place[3]-place[1])*H*.45/max(ey,1e-9),.075*H/h)
+        rows[n]=(w,h,ox,oy,anchor,box,shots)
+    if fit<.5 or not math.isfinite(fit):raise ValueError('locked visual group cannot fit readably; use compatible pattern or disable lock: '+group['id'])
+    result={}
+    for n,(w,h,ox,oy,anchor,box,shots) in rows.items():
+        r={'center_normalized':[anchor[0]+ox*fit/W,anchor[1]+oy*fit/H],'width_px':w,'height_px':h,'uniform_fit':fit,'slot_alignment':['native_origin','native_origin'],'consistency_id':group['id'],'typographic_scale':nominal*fit,'horizontal_stretch':stretch,'layout_anchor_normalized':anchor}
+        report={'group_id':states[n]['target_group_id'],'ordinals':[n],'separation':[],'anchor_kind':['locked_native_origin','locked_native_origin'],'layout':{n:r},'resolved_anchor_normalized':anchor,'target_safe_box':box,'target_shot_ranges':[[s['start_frame'],s['end_frame']] for s in shots],'target_uniform_scale':fit,'primary_height_px':h*fit,'origin':policy['origin'],'consistency_id':group['id']}
+        result[n]=(r,report)
+    return result
+
+
 def run(resolve,context):
     command=context['command']; run_id=context['run_id']; payload=command['payload']
     root=Path(payload['repository_root']).resolve()
@@ -351,8 +459,11 @@ def run(resolve,context):
         target=plan['target']; canvas=target['canvas']; W,H,fps,total=(canvas[k] for k in ('width','height','fps','frames'))
         # Recompute the immutable target bindings from the exact template and
         # target transcript, independently of any saved reference occurrence IDs.
-        expected=bind(doc,transcript,target_sha256=sha(files['raw']),template_sha256=sha(files['template']),transcript_sha256=sha(files['transcript']),target_canvas=canvas,start_seconds=target['source_interval_seconds'][0],end_seconds=target['source_interval_seconds'][1],background=target['background'],intent=load_json(files['intent']) if 'intent' in files else None,intent_sha256=sha(files['intent']) if 'intent' in files else None)
+        expected=bind(doc,transcript,target_sha256=sha(files['raw']),template_sha256=sha(files['template']),transcript_sha256=sha(files['transcript']),target_canvas=canvas,start_seconds=target['source_interval_seconds'][0],end_seconds=target['source_interval_seconds'][1],background=target['background'],intent=load_json(files['intent']) if 'intent' in files else None,intent_sha256=sha(files['intent']) if 'intent' in files else None,adaptation=load_json(files['adaptation']) if 'adaptation' in files else None)
         req(plan==expected,'target plan does not match verified inputs')
+        if 'target_adaptation' in plan:
+            req(plan['target_adaptation']['proof_source_sha256']==sha(files['proof_source']),'adaptation footage evidence mismatch')
+            result['target_adaptation']=plan['target_adaptation']
         req(sha(files['proof_source'])!=doc['source']['sha256'],'target proof is reference source')
         result['reference']=plan['reference']; result['target']=target
         if 'semantic_summary' in plan: result['semantic_summary']=plan['semantic_summary']
@@ -415,9 +526,21 @@ def run(resolve,context):
             result['native_results'].append(row)
             req(row['status']=='applied',f'target caption {n} has unresolved native appearance')
         result['composition_layouts']=[]
+        locked_prepared={}; locked_layouts={}
+        for lock in plan.get('consistency_groups',[]):
+            for n in lock['ordinals']:
+                req(n not in locked_prepared,'duplicate locked caption')
+                activate(states[n]);locked_prepared[n]=_seed_measured_text(items[n],states[n],plan,native,flash,f09,canary)
+            locked_layouts.update(_locked_layout(lock,states,locked_prepared,plan))
+        if 'consistency_groups' in plan:result['consistency_groups']=plan['consistency_groups']
         for group in plan['assignments']:
             ops=[states[n] for n in group['ordinals']]
-            if not _needs_group_layout(ops):
+            if len(ops)==1 and ops[0]['ordinal'] in locked_layouts:
+                op=ops[0];n=op['ordinal'];activate(op)
+                layout,report=locked_layouts[n];result['composition_layouts'].append(report)
+                finish(_finish_measured_text(items[n],locked_prepared[n],plan,native,flash,f09,canary,composition=layout),n)
+                continue
+            if 'target_adaptation' not in plan and not _needs_group_layout(ops):
                 for op in ops:
                     activate(op);n=op['ordinal']
                     finish(_new_measured_text(items[n],op,plan,native,flash,f09,canary),n)
@@ -429,7 +552,8 @@ def run(resolve,context):
                 activate(op);n=op['ordinal']
                 prepared[n]=_seed_measured_text(items[n],op,plan,native,flash,f09,canary)
             metrics={n:v[3:7] for n,v in prepared.items()}
-            layout,report=_group_layout(ops,metrics,plan['reference']['canvas'],canvas)
+            if 'target_adaptation' in plan:layout,report=_target_placement(ops,metrics,plan)
+            else:layout,report=_group_layout(ops,metrics,plan['reference']['canvas'],canvas)
             result['composition_layouts'].append(report)
             for op in ops:
                 activate(op);n=op['ordinal']
