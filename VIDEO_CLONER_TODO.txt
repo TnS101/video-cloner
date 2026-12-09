@@ -1,74 +1,63 @@
 # VIDEO CLONER — ЕДИНЕН TODO / CHECKLIST
 
-Актуализирано: 07.12.2026 — §17, real pattern translation и Target-aware Adaptation.
-Ориентировъчна цел за MVP: 06.12.2026 (не абсолютен deadline). Максимално бърз доказан напредък, без компромис с основната Win Condition. Водещ договор: DESIGN_DECISIONS.md.
-ТЕКУЩА ПОЗИЦИЯ: A1d Gold Candidate Completion & Native Proof — NEXT, Static MVP FIX; V9.4 offline PASS, local UI confirmation pending. V8/Gen 1 mechanism ACCEPT.
-Историческите блокове са запазени; актуалният task-batched checklist е непосредствено по-долу.
+Актуализирано: 09.12.2026 — AI-assisted Template Creation, Faithful Cross-source Proof и оставащ Static gate.
+Водещ договор: DESIGN_DECISIONS.md §§14–18 (одобреният §18 е инсталиран локално чрез Recovery patch; remote документацията може да изостава).
+Цел на owner: end-to-end MVP + Auto Editor skeleton възможно най-бързо; срокът 09.12.2026 вечерта е цел, НЕ доказателство за завършеност.
+ТЕКУЩА ПОЗИЦИЯ: A1e — Faithful complex cross-source POC, native PASS; visual guardrails FIX. Final Static FIX, animations BLOCKED.
+Последен известен local HEAD преди този documentation update: f4ad923abfeffc7afda3b953427e07a1b7b96fef; значителен непубликуван production diff. Remote code не е актуалният local code.
 
-[X] прието / доказано   [~] частично / proof   [ ] предстои   [D] отложено
+[X] приет конкретен механизъм / доказан proof   [~] частично / FIX   [ ] предстои   [D] отложено
+Статусите НЕ са execution queue. Owner избира scope, следващ batch и ACCEPT. Native/API PASS ≠ visual ACCEPT.
 
-**СТАТУСИТЕ НЕ СА EXECUTION QUEUE. СЛЕДВАЩАТА ЗАДАЧА Я ИЗБИРА OWNER.**
-
-## АКТУАЛЕН TASK-BATCHED MVP CHECKLIST — 07.12.2026 (водещ над историческите блокове)
+## АКТУАЛЕН TASK-BATCHED MVP CHECKLIST — 09.12.2026 (водещ над историческите записи)
 
 A. Static MVP Completion — ACTIVE / FIX
-[X] Native static geometry/appearance, exact-source APPLY, portable SAVE/LOAD — приети механизми.
-[X] Template Editor Final UI/UX — OWNER ACCEPT; Web UI/Content Ecosystem standard (§17.4); polishing DEFER.
-[X] V1–V5 semantic metadata, temporal binding, mixed composition, Persist/Build up — testing proofs.
-[X] V6 relative composition — owner ACCEPT testing checkpoint (ff890d8); не MVP.
-[X] Real Pattern Translation diagnostic — actual template, 30/30, 35/35, 9/38 used, 26/30 matched states; mandatory contact sheets (§17).
-[~] A1. Target-aware Pattern Adaptation — един разрешен batch: shot-aware positioning/face avoidance, adaptive scale, pattern compatibility/semantic accents, composition stability, background readability, before/after contact sheets. Първи agent-assisted plan proof с досегашното footage, без per-caption manual dependency, без source template mutation. FIX до реално визуално доказателство.
-[X] A1a. V7 agent-assisted integration proof — 32/32 native, 35/35 words, 31/32 matched states; not autonomous.
-[X] A1b. Deterministic Target Compiler skeleton — local shot/face evidence, safe zone/contrast scoring, compatibility, semantic heuristic, plan generation without ChatGPT, optional simple one-line consistency group position/typographic scale locks; independent custom compositions unchanged. Same footage proof + contact sheets; unattended novel footage at generalization gate. §17.5. V8 testing checkpoint ACCEPT; independent vertical one-liner generalization ACCEPT.
-[X] A1b proof: V8 independent local run 29/29, 35/35, four consistency groups; Generalization 1 vertical 54/54, 44 common + 10 accents, two patterns used. Complex custom generalization remains open.
-[~] A1c. Typography & Temporal Authority — ACTIVE, one batch (§17.6): explicit font size, auto-size text box, duplicate and proportional resize, wider evidence/review context bounded by shot, optional detected/added per-role timing overrides with existing preset defaults, preview and acceptance, portable relationship recipes mapped to target word timings, backward-compatible SAVE/LOAD + exact/cross-source native proof. Preserve in-progress editor work and accepted flat UI. Source overlay is not a bug.
-[~] A1d. Gold Benchmark proof (§17.7): owner-verified corrected reusable patterns/temporal recipes in existing portable JSON, exact source + native full/captions-only proof; preserve original automatic observations and corrected values separately. Compare against automatic extraction, use compatible validated fallbacks and generic fixes where justified; keep independent holdout for generalization. No training pipeline or benchmark infrastructure; owner sequences after builder.
-[~] A1d checkpoint: DdcjzkthTA7 V93 portable JSON valid; 65 patterns / 99 occurrences / 174 source states; 50 Ready / 15 pending, 13 canonical unresolved. V9.4 final event/queue fix offline PASS. Finish actual timing and native exact-source V9 surface/typography proof; owner Gold ACCEPT only for verified patterns. See §17.8 and handoff.
-[ ] A1e. Generalization 2 — different approved template with complex custom compositions, same independent vertical target; no agent-authored plan, mandatory contact sheets. Verify portable timing and optional consistency coexist.
-[ ] A2. Final Static gate — production round-trip, actual usable cross-source adaptation, same candidate three-reference-Reel regression (Tier 3 stress), source/full/captions-only MP4s + exact reports, representative contact sheets, owner ACCEPT. Исторически unresolved metadata да не противоречи на V4 proof; не затваряй доказани материални дефекти чрез броя operations.
+[X] Native editable static geometry/appearance, portable SAVE/LOAD, deterministic exact-source APPLY — доказани механизми.
+[X] Template Editor V9.5 — OWNER ACCEPT. Segment deletion, grouping, exclusive end boundaries, global font styles, selection без seek, context hotkeys, Rejected. UI/UX затворен освен материален функционален дефект.
+[X] V1–V8 cross-source binding, Persist/Build up, relative layout, consistency; Gen 1 independent vertical simple-pattern proof 54/54 words — приети за доказания scope, не universal editing intelligence.
+[X] A1d. Owner Gold baseline — оригиналният DdcjzkthTA7 JSON запазен (65 patterns, 99 occurrences, 174 source states). Gold R4 exact-source run 20261208T145736508Z_5a6c355a910e4491b018ad20d0f30ab8: 126/126 operations, 69 temporal, 0 failures, two MP4s; geometry retry и perspective readback fix PASS. Native timing OWNER ACCEPT. Остатъчни visual defects; не Final Static ACCEPT.
+[D] Local Intelligence R1–R4 detection/clustering experiments: последният Automatic R4 REJECTED (60/174 suppressions, 2 geometry operations). Recovery към Gold-compatible V9.5, запазени editor/native fixes. Не възстановявай rejected heuristics. Duplicate ownership, OCR blind spots и fragmentation остават limitations; допълнителен tuning само при конкретен системен дефект/owner scope.
+[X] AI-assisted Template Creation — OWNER ACCEPT като workflow. Stable Template Editor.exe / localhost server, one-click Export for AI Correction, текущ draft + source MP4 + cached evidence + contract + PROMPT.txt, ChatGPT Project, JSON Load/Save. Без mandatory AI runtime, API или нов schema.
+[X] AI correction proof: 65 → 34 review entries (33 active, 1 rejected), 174/174 source states preserved, 52 suppressions after visual review, 134 temporal operations. Owner оценява 30–40 min saved за сложен Reel; не corpus-wide benchmark. Original Gold / automatic / corrected templates отделно. AI correction не е доказателство за локална automatic detection.
+[~] AI Static R2 exact-source native proof: batch 20261208T202218429Z_b70c16ad45bc48af96231a3fa2fb0ec8, 186/186 operations (134 + 52), 0 native failures, two MP4s; ok:false за 33 pending timing reviews. Значително подобрени custom captions, оставащ polish и owner acceptance. Не маркирай review flags автоматично.
+[~] A1e. Complex Generalization / Faithful Real Pattern Translation — controlled POC, NOT full visual acceptance. Предишният 24-caption diagnostic cross result е визуално REJECTED; invented black outline премахнат. Latest native run 20261209T081640398Z_861213379c1a4f919662d41fe806082f: 26/26 applied, 54/54 target words, 2 MP4s (720x1280, 24 fps, 1151 frames), native_ok:true, base untouched. Explicit pattern/phrase selection, deterministic retargeting/application, no AI runtime. 4 complex patterns + 1 common pattern: v2p061 sequential YOU/CANNOT/LEARN -> NEWEST/PROSPER/LISTING (Impact Regular, blue); v2p042 independent roles four/bedrooms; v2p065 five-role yellow Build up; v2p015 mixed Regular/Bold Italic contact/me/TODAY. Font/face/color native readback; no added outline. 29 deferred reference patterns; not evidence of automatic creative selection or universal portability. Owner recognizes strong initial POC, not Final Static ACCEPT.
+[ ] A1e remaining — targeted native readability/geometry and portable relationship fixes, one focused batch if owner authorizes. Reuse existing native measurement, V6 relative layout and V8 optional consistency locks. Actual output bounds vs planned bounds (ordinal 18 walnut growth., frames 232–246: frame 238 reaches x=719 despite planned 406 px width on 720 px canvas); inspect measurement/carrier state, fix actual clipping, not blanket shrink. Respect safe canvas/shot-level fit, readable minimum sizes/spacing, preserve hierarchy and genuine independent sizes. Yellow build-up minimum planned glyph height ~16.8 px and adjacent gaps ~2.6 px; TODAY five frames — static readability review. No silent font/color/outline substitution; incompatible pattern -> explicit review or alternate approved pattern. Preserve exact-source path, Gold JSON, V9.5, old V8/G1 mechanisms. Use actual captions-only/full render comparisons with reference, exact IDs; no new generalized guardrail/validation framework.
+[ ] A2. Final Static gate: human/AI polish of material visual defects, reviewed portable template and exact-source proof; 3–5 visually convincing complex translations with independent starts/ends/persistence, no clipping/unintended overlap/illegible size or timing; same-candidate three-reference-Reel regression DZsqH7auhjt, Df2FOWBhCrR, DdcjzkthTA7 using valid caches, source/full/captions-only and exact reports; owner review and explicit Final Static ACCEPT. No full regression after each reversible fix; sampling != exhaustive. Isolated complex effects can be explicit DEFER, not missing material visual phrases. Native PASS alone does not close gate.
 [D] Automatic Occlusion Classification; no automatic mask inference.
+[D] Additional broad OCR/heuristic clustering and editor UI polishing; accepted V9.5 baseline remains. AI-assisted correction is intentional MVP capability, not a requirement for every template.
 
-B. Animation Intelligence & Editor (след Final Static OWNER ACCEPT)
-[ ] Reuse existing animation detection/matcher and local presets; automatic suggestions/Top 3 uncertain; selective review.
-[ ] Minimal animation preview/selection/correction in existing Template Editor; save recipes; shared preview ACCEPT.
+B. Animation Intelligence & Editor — BLOCKED until explicit Final Static OWNER ACCEPT
+[ ] Reuse existing animation detection/matcher, native presets and evidence. Investigate animation-aware visual identity and stable pose vs entrance/exit/motion states: movement is plausible source of duplicate OCR identities/size inconsistencies, not established explanation for every duplicate. Preserve one visual role with separate motion/appearance states where evidence supports it. Do not normalize intentional hierarchy.
+[ ] Minimal animation preview/selection/correction in existing Template Editor, AI-assisted optional, portable recipes, shared owner acceptance. No second editor or custom framework.
 
 C. Native & Cross-source Animation APPLY
-[ ] Exact-source native editable animation and cross-source timing/composition adaptation; preserve accepted static mechanisms; shared real visual ACCEPT.
+[ ] Exact-source native editable animation and cross-source timing/composition adaptation; preserve accepted static mechanisms. Native visual proof + owner review.
 
 D. Complete Editing DNA & Persistence
-[ ] All available analysis layers (captions, animation, cuts, transitions, audio, beatmap, motion/VFX, retiming); full portable SAVE/LOAD including identities, uncertainty, temporal recipes.
-[ ] Correction Intelligence: observed evidence separate from material editor corrections, no telemetry framework; round-trip proof.
+[ ] All available analysis layers (captions, animation, cuts, transitions, audio, beatmap, motion/VFX, retiming) in portable Smart Template SAVE/LOAD; preserve source observations, corrected values, categories, identities, uncertainty and temporal recipes separately.
+[ ] Correction Intelligence from Gold cases: improve only evidenced reusable systematic failures; no Reel-specific production rules, no training/telemetry infrastructure. Optional AI second pass on deterministic preview, human polish. Verified templates execute without AI.
 
-E. Integrated Web UI MVP
-[ ] Analyze URL/local video, CPU/GPU, existing pipeline; compact Top 3 + up to 2 contextual real font candidates with source cut-outs.
-[ ] Reuse accepted Template Editor, theme/hotkeys/review UX; minimal brand palette; integrated Analyze→Review→Save→Load→Apply, no technical commands for normal usage; usability gate.
+E. Unified Web UI MVP — mandatory, reuse accepted UI and local server
+[ ] One localhost application/launcher calling existing subsystems: Reel URL/local video → local analysis → Top 3 (+ real contextual alternatives) → Smart Template draft → AI export/import → Template Editor human polish → Save/Library → Compiler → Editing Plan review → Auto Editor. No duplicated pipeline/editor or mandatory shell steps in normal use.
+[ ] Minimal UI for template library, selected categories and brand palette; use existing dark flat visual standard. Integrate actual modules, not mock screens.
 
-F. Final Video Cloner MVP
-[ ] Two different reference Reels through same production code; third stress/regression probe. Reusable approved template on genuinely new footage/transcript, no prepared diagnostic plan; owner ACCEPT, editable useful result, minimal human correction.
+F. Template Compiler + Editing Plan / Pre-Application Mode
+[X] V8/G1 deterministic skeleton and controlled faithful translation mechanisms exist; preserve.
+[ ] Combine one or multiple verified templates under human-controlled pattern/category selection (common/highlight/accent/detail), brand kits/palettes, optional reproducible selection. Actual target footage/transcript timings and pattern provenance retained; no implicit appearance mutation.
+[ ] Separate pattern translation from creative assignment. Compiler builds deterministic initial target Editing Plan (shot compatibility, temporal bindings, anchors, readable fit, optional consistency). Full editing logic is NOT demonstrated by controlled diagnostic proof.
+[ ] Editing Plan review/correction layer after Compiler and before Auto Editor, analogous to Template Editor: editable target assignments/positions/timing/usage, preview on real target, optional AI-assisted correction and human polish, SAVE concrete plan. Target-only changes never rewrite reference Smart Templates. Reuse existing contracts, UI and preview; no new execution engine. AI can propose/edit plan, never required for actual playback/application. Avoid per-caption manual dependency; default should be usable.
+[ ] Prove automatic/default selection on genuinely new footage separately from explicitly selected diagnostic patterns. Full semantic coverage alone is insufficient. Real reference/target/full comparison; report deferred/unsupported patterns.
 
-G. Smart Template Compiler & Pre-Application Mode — near-term after gates unless owner authorizes focused proof earlier
-[ ] Multiple templates, compatible pattern selection, observed usage separate from target policy; fixed/controlled shuffle, source identity.
-[ ] Automatic semantic classification/suggestions, context-aware highlights/density, pattern assignment and target shot adaptation; optional ChatGPT agent, actual edited timeline timing.
-[ ] Automatic target preview/mockups and default apply; optional 2–3-click target-only overrides (composition/shot size/anchor/alignment, pattern, supported mask); never rewrite source template, never require manual review of most captions. Manual mask fallback separate from deferred automatic occlusion. Prove unattended/default usefulness before declaring automation complete.
+G. Auto Editor / Content Ecosystem — skeleton mandatory for end-to-end MVP
+[ ] Execute saved concrete Editing Plan via existing deterministic native Resolve adapter, editable timeline, preview, export, no AI runtime. Reuse proven modules; optional rough cut, real timing mapping, SFX/transitions/zoom/pan as supported. Script Writer initial integration through text/JSON/intent plus actual transcript, not new service infrastructure.
+[ ] End-to-end MVP: at least two different reference Reels through same production code, third stress/regression Reel, verified Smart Template on genuinely independent target, real usable output, human/AI optional corrections before apply, owner ACCEPT. Supported animations after Static gate. Do not claim universal creative intelligence or perfect OCR.
+[D] Extended production stress testing, other editors, hosted/cloud scaling, extensive automation/training/refactors after MVP unless actual blocker.
 
-H. Auto Editor / Content Ecosystem
-[ ] Rough cut, real timing mapping, optional Script Writer sync, SFX, transitions, zoom/pan, stability; deterministic native execution from concrete plan. Same repo, Resolve first adapter. Reuse accepted UI language for ecosystem. No broad architecture/refactor or connectors until owner authorizes.
+## WIN CONDITION — CURRENT
 
-Историческите записи по-долу са запазени като evidence, не execution queue. §17 и §16 имат предимство пред старите deadlines, per-fix full regression и stale scope. Owner controls sequencing; no animations before A2.
+Reel → local Video Cloner / Top 3 → Automatic Smart Template → optional AI-assisted correction (mandatory available capability) → human polish and owner approval → portable Verified Smart Template Library → Template Compiler (one/multiple templates, categories, brand kit, target footage + actual timings) → reviewable concrete Editing Plan (human/AI-assisted optional) → deterministic Auto Editor native editable output. One Unified Web UI. AI assistance is allowed during asset/plan creation; neither saved template nor saved plan requires AI for execution. Editing DNA fidelity + convincing usable reconstruction, not pixel-perfect clone. Native visual evidence + owner acceptance, not operation counts.
 
----
-
-## WIN CONDITION
-
-Instagram Reel URL → локален детерминистичен анализ на ВСИЧКИ налични слоеве → Top 3 реални caption style/animation кандидати за всяка различна style група → визуален човешки избор → правилно editable приложение в Resolve → durable editor-neutral Editing DNA с ВСИЧКИ налични analysis layers + Smart Template SAVE/LOAD → по-късно отделен Auto Editor проект.
-
-Smart Template е крайният продукт; Resolve е задължителен application/visual proof. MVP: текущият Reel + поне един различен Reel през същия код, без Reel-specific patches. Минималният UI е задължителен; красивият UI и Auto Editor са след MVP.
-
-Resolve = задължителен proof/adapter. Никой AI агент не участва в production обработката. Owner решения от 02.12.2026: Editing DNA fidelity + убедителна реконструкция; относителни composition relationships; повторяемите доказани patterns са defaults, единичните optional; несигурна оклузия е optional с low confidence, без принудително application; animation type/timing/character/relationships + надеждни параметри; бъдещият Auto Editor използва надежден fallback и пита само при съществена несигурност; Static ACCEPT = надеждни основни patterns + real proof + документирани edge cases. Виж DESIGN_DECISIONS.md §§9–12.
-
-**ВАЖНО:** Animation matching търси най-близките РЕАЛНИ локални presets, не 1:1 копиране. Работи с детерминистичен fingerprint на механизъм, посока, форма, последователност, приблизителен timing и coverage. Custom source animations могат да се сравняват с nearest presets; НЕ се изисква индивидуално frame-by-frame tuning или точна playback speed за всеки caption.
-
-`Unknown` означава непотвърден механизъм, НЕ празен избор. При налична библиотека се предлагат до 3 реални кандидата за ръчен избор, като ясно се различават измерена прилика и резервна подредба по поддържани канали.
+Историческите записи по-долу са запазени за evidence и механизмите за reuse, НЕ актуална execution queue. Старите статути, срокове, per-fix regression указания и формулировки за AI/Auto Editor се подчиняват на текущия checklist и DESIGN_DECISIONS §§16–18. Owner определя следващите задачи; no animations before A2.
 
 ---
 
